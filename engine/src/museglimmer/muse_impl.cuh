@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #define CK(x)                                                                  \
@@ -163,6 +164,134 @@ __global__ void k_gemv(const uint8_t* W, size_t row_bytes, int n_in, const float
     if (threadIdx.x == 0) y[o] = acc;
 }
 
+constexpr int kGemvR = 8;    // output rows per block in the batched form
+constexpr int kGemvT = 64;   // tokens per block: a weight row is dequantized once for this many of them
+
+/// y[t][o] = W[o] . x[t], x laid out [nt][n_in], y [nt][n_out]: the same arithmetic as k_gemv, one dequant per row
+/// per token tile (grid = ceil(nt / kGemvT) x ceil(n_out / kGemvR), 256 threads = 8 rows x 32 tokens, two tokens each).
+template <int T>
+__global__ void k_gemm(const uint8_t* W, size_t row_bytes, int n_in, const float* x, float* y, int n_out, int nt) {
+    __shared__ float sa[kGemvR][32];
+    __shared__ float sb[kGemvT][32];
+    const int o0 = blockIdx.y * kGemvR, t0 = blockIdx.x * kGemvT;
+    const int lane = threadIdx.x, r = lane >> 5, t = lane & 31;
+    const int nr = min(kGemvR, n_out - o0), ntile = min(kGemvT, nt - t0);
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int c = 0; c < n_in / 32; ++c) {
+        if (lane < nr) deq32<T>(W + (size_t) (o0 + lane) * row_bytes, c, sa[lane]);
+        for (int i = lane; i < kGemvT * 32; i += 256)
+            sb[i >> 5][i & 31] = (t0 + (i >> 5) < nt) ? __ldg(x + (size_t) (t0 + (i >> 5)) * n_in + 32 * c + (i & 31)) : 0.f;
+        __syncthreads();
+        const float* ar = sa[r];
+        if (t < ntile) {
+            const float* b0 = sb[t];
+            for (int l = 0; l < 32; ++l) acc0 += ar[l] * b0[l];
+        }
+        if (t + 32 < ntile) {
+            const float* b1 = sb[t + 32];
+            for (int l = 0; l < 32; ++l) acc1 += ar[l] * b1[l];
+        }
+        __syncthreads();
+    }
+    if (r < nr) {
+        if (t < ntile) y[(size_t) (t0 + t) * n_out + o0 + r] = acc0;
+        if (t + 32 < ntile) y[(size_t) (t0 + t + 32) * n_out + o0 + r] = acc1;
+    }
+}
+
+/// x as int8 with a scale per 32 values, for the dp4a gemv (grid = n / 32 blocks of 32 threads).
+__global__ void k_quant_x(const float* x, int8_t* q, float* dx, int n) {
+    const int c = blockIdx.x;
+    float amax = 0.f;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) amax = fmaxf(amax, fabsf(x[(size_t) c * 32 + i]));
+    for (int s = 16; s; s >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, s));
+    amax = __shfl_sync(0xffffffffu, amax, 0);
+    const float d = amax / 127.f;
+    if (threadIdx.x == 0) dx[c] = d;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x)
+        q[(size_t) c * 32 + i] = (int8_t) (d > 0.f ? lrintf(x[(size_t) c * 32 + i] * (127.f / amax)) : 0.f);
+}
+
+/// y[o] = W[o] . x for IQ4_XS, the int8 dot (dp4a): one warp per row, eight rows a block, so every lane walks
+/// several chunks and the reads overlap.  grid = ceil(n_out / 8), 256 threads.
+constexpr int kGemvRows = 8;
+__global__ void k_gemv_iq4(const uint8_t* W, size_t row_bytes, int n_in, const int8_t* xq, const float* dx, float* y,
+                           int n_out) {
+    const int rowi = blockIdx.x * kGemvRows + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (rowi >= n_out) return;
+    const uint8_t* row = W + (size_t) rowi * row_bytes;
+    float acc = 0.f;
+    for (int c = lane; c < n_in / 32; c += 32) {
+        const uint8_t* b = row + 136 * (c >> 3);
+        const int ib = c & 7;
+        const float dl = h2f(ld16(b)) *
+                         (float) ((((b[4 + ib / 2] >> (4 * (ib & 1))) & 0xf) | (((ld16(b + 2) >> (2 * ib)) & 3) << 4)) - 32);
+        const uint8_t* qs = b + 8 + 16 * ib;   // the block is 136 bytes, so only 8-byte aligned
+        const uint2 q0 = __ldg((const uint2*) qs), q1 = __ldg((const uint2*) qs + 1);
+        const uint32_t qw[4] = {q0.x, q0.y, q1.x, q1.y};
+        int8_t wv[32];
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t qb = (uint8_t) (qw[j >> 2] >> (8 * (j & 3)));
+            wv[j] = kvalues_iq4nl[qb & 0xf];
+            wv[j + 16] = kvalues_iq4nl[qb >> 4];
+        }
+        const uint32_t* ww = (const uint32_t*) wv;
+        const uint32_t* xw = (const uint32_t*) (xq + (size_t) c * 32);
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        s0 = __dp4a((int) ww[0], (int) xw[0], s0);
+        s1 = __dp4a((int) ww[1], (int) xw[1], s1);
+        s2 = __dp4a((int) ww[2], (int) xw[2], s2);
+        s3 = __dp4a((int) ww[3], (int) xw[3], s3);
+        s0 = __dp4a((int) ww[4], (int) xw[4], s0);
+        s1 = __dp4a((int) ww[5], (int) xw[5], s1);
+        s2 = __dp4a((int) ww[6], (int) xw[6], s2);
+        s3 = __dp4a((int) ww[7], (int) xw[7], s3);
+        acc += dl * dx[c] * (float) ((s0 + s1) + (s2 + s3));
+    }
+    for (int s = 16; s; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
+    if (lane == 0) y[rowi] = acc;
+}
+
+/// The same for Q6_K (the output projection): scales per 16 values, so two scaled int8 dots per chunk.
+__global__ void k_gemv_q6(const uint8_t* W, size_t row_bytes, int n_in, const int8_t* xq, const float* dx, float* y,
+                          int n_out) {
+    const int rowi = blockIdx.x * kGemvRows + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (rowi >= n_out) return;
+    const uint8_t* row = W + (size_t) rowi * row_bytes;
+    float acc = 0.f;
+    for (int c = lane; c < n_in / 32; c += 32) {
+        const uint8_t* b = row + 210 * (c >> 3);
+        const int j = c & 7, n = j >> 2, r = j & 3;
+        const uint8_t* ql = b + 64 * n;
+        const uint8_t* qh = b + 128 + 32 * n;
+        const int8_t* sc = (const int8_t*) (b + 192) + 8 * n;
+        const float d = h2f(ld16(b + 208));
+        int8_t wv[32];
+        for (int l = 0; l < 32; ++l) {
+            int q;
+            if (r == 0) q = (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4);
+            else if (r == 1) q = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4);
+            else if (r == 2) q = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+            else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+            wv[l] = (int8_t) (q - 32);
+        }
+        const uint32_t* ww = (const uint32_t*) wv;
+        const uint32_t* xw = (const uint32_t*) (xq + (size_t) c * 32);
+        int a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        a0 = __dp4a((int) ww[0], (int) xw[0], a0);
+        a1 = __dp4a((int) ww[1], (int) xw[1], a1);
+        a0 = __dp4a((int) ww[2], (int) xw[2], a0);
+        a1 = __dp4a((int) ww[3], (int) xw[3], a1);
+        b0 = __dp4a((int) ww[4], (int) xw[4], b0);
+        b1 = __dp4a((int) ww[5], (int) xw[5], b1);
+        b0 = __dp4a((int) ww[6], (int) xw[6], b0);
+        b1 = __dp4a((int) ww[7], (int) xw[7], b1);
+        acc += d * dx[c] * ((float) sc[2 * r] * (float) (a0 + a1) + (float) sc[2 * r + 1] * (float) (b0 + b1));
+    }
+    for (int s = 16; s; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
+    if (lane == 0) y[rowi] = acc;
+}
+
 template <int T> __global__ void k_row(const uint8_t* W, size_t row_bytes, int row, int n, float* out) {
     const uint8_t* r = W + (size_t) row * row_bytes;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n / 32; c += gridDim.x * blockDim.x) deq32<T>(r, c, out + 32 * c);
@@ -223,6 +352,55 @@ __global__ void k_append16(__half* kc, __half* vc, const float* k, const float* 
     if (i >= HKV * D) return;
     kc[(size_t) pos * HKV * D + i] = __float2half(k[i]);
     vc[(size_t) pos * HKV * D + i] = __float2half(v[i]);
+}
+
+/// Per-head RMS norm on q or k, for the rows of a batched prefill (grid = heads x rows): written in place.
+__global__ void k_qk_norm_b(float* qk, const float* w, int D, int H, float eps) {
+    __shared__ float sh[kThreads];
+    const int h = blockIdx.x, t = blockIdx.y;
+    float* hd = qk + ((size_t) t * H + h) * D;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) s += hd[i] * hd[i];
+    s = block_sum(s, sh);
+    const float r = 1.0f / sqrtf(s / (float) D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) hd[i] *= r * w[i];
+}
+
+/// NORM (adjacent-pair) RoPE over the first n_rot dims, in place, per head of each row (grid = heads x rows).
+__global__ void k_rope_b(float* qk, int D, int n_rot, int H, int pos0, float base) {
+    const int t = blockIdx.y;
+    float* h = qk + ((size_t) t * H + blockIdx.x) * D;
+    const int half = n_rot / 2;
+    if (threadIdx.x < half) {
+        const int i = threadIdx.x;
+        const float theta = (float) (pos0 + t) * powf(base, -2.0f * (float) i / (float) n_rot);
+        const float cs = cosf(theta), sn = sinf(theta);
+        const int a_i = 2 * i, b_i = 2 * i + 1;
+        const float a = h[a_i], b = h[b_i];
+        h[a_i] = a * cs - b * sn;
+        h[b_i] = a * sn + b * cs;
+    }
+}
+
+/// The rows of a batched prefill into the cache (grid = vectors x rows); a ring is the window cache's cells.
+__global__ void k_append16_b(__half* kc, __half* vc, const float* k, const float* v, int pos0, int HKV, int D, int ring) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= HKV * D) return;
+    const int pos0t = pos0 + t;
+    const size_t cell = (size_t) (ring ? pos0t % ring : pos0t) * HKV * D + i;
+    kc[cell] = __float2half(k[(size_t) t * HKV * D + i]);
+    vc[cell] = __float2half(v[(size_t) t * HKV * D + i]);
+}
+
+/// The same, full width.
+template <int Dummy = 0>
+__global__ void k_append_b(float* kc, float* vc, const float* k, const float* v, int pos0, int HKV, int D, int ring) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= HKV * D) return;
+    const int pos0t = pos0 + t;
+    const size_t cell = (size_t) (ring ? pos0t % ring : pos0t) * HKV * D + i;
+    kc[cell] = k[(size_t) t * HKV * D + i];
+    vc[cell] = v[(size_t) t * HKV * D + i];
 }
 
 constexpr int kTile = 4096;   // scores per pass: a row is read in tiles of this many positions (online softmax)
@@ -326,6 +504,55 @@ __global__ void k_attn16(const float* q, const __half* kc, const __half* vc, con
     if (has) out[(size_t) h * D + threadIdx.x] = a / l * sigm(gate[(size_t) h * D + threadIdx.x]);
 }
 
+/// The batched form of k_attn / k_attn16: grid = heads x rows, the row's own position pos0 + blockIdx.y, its window
+/// edge from swa (0 = full attention).
+__device__ __forceinline__ float kv_ld(const float& v) { return v; }
+__device__ __forceinline__ float kv_ld(const __half& v) { return __half2float(v); }
+
+template <class KV>
+__global__ void k_attn_b(const float* q, const KV* kc, const KV* vc, const float* gate, float* out, int H, int HKV,
+                         int D, int pos0, int swa, int ring, float scale) {
+    extern __shared__ float sc[];
+    __shared__ float sh[kThreads];
+    const int h = blockIdx.x, t = blockIdx.y, kvh = h / (H / HKV);
+    const int pos = pos0 + t;
+    const int p0 = swa && pos + 1 > swa ? pos + 1 - swa : 0;
+    const float* qh = q + ((size_t) t * H + h) * D;
+    const int n_pos = pos + 1 - p0;
+    const bool has = threadIdx.x < D;
+    float m = -INFINITY, l = 0.f, a = 0.f;
+    for (int beg = 0; beg < n_pos; beg += kTile) {
+        const int n = min(kTile, n_pos - beg);
+        for (int p = threadIdx.x; p < n; p += blockDim.x) {
+            const int c = ring ? (p0 + beg + p) % ring : p0 + beg + p;
+            const KV* kp = kc + ((size_t) c * HKV + kvh) * D;
+            float s = 0.f;
+            for (int i = 0; i < D; ++i) s += qh[i] * kv_ld(kp[i]);
+            sc[p] = s * scale;
+        }
+        __syncthreads();
+        float mx = -INFINITY;
+        for (int p = threadIdx.x; p < n; p += blockDim.x) mx = fmaxf(mx, sc[p]);
+        mx = block_max(mx, sh);
+        const float nm = fmaxf(m, mx), corr = expf(m - nm);
+        float sum = 0.f;
+        for (int p = threadIdx.x; p < n; p += blockDim.x) {
+            sc[p] = expf(sc[p] - nm);
+            sum += sc[p];
+        }
+        sum = block_sum(sum, sh);
+        if (has) {
+            a *= corr;
+            for (int p = 0; p < n; ++p)
+                a += sc[p] * kv_ld(vc[((size_t) ((ring ? (p0 + beg + p) % ring : p0 + beg + p) * HKV) + kvh) * D + threadIdx.x]);
+        }
+        l = l * corr + sum;
+        m = nm;
+        __syncthreads();
+    }
+    if (has) out[((size_t) t * H + h) * D + threadIdx.x] = a / l * sigm(gate[((size_t) t * H + h) * D + threadIdx.x]);
+}
+
 __global__ void k_swiglu(const float* g, const float* u, float* h, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) h[i] = silu(g[i]) * u[i];
@@ -368,7 +595,25 @@ template <int T> void gemv_t(const uint8_t* w, size_t row_bytes, int64_t n_in, i
     k_gemv<T><<<(int) n_out, kThreads>>>(w, row_bytes, (int) n_in, x, y, (int) n_out);
 }
 
+int8_t* g_xq = nullptr;   // the int8 activation scratch of the dp4a gemv (n_ff values)
+float* g_dxq = nullptr;
+int8_t* g_xqb = nullptr;  // the batched form: g_xqb_rows rows of n_ff, with their 32-value scales
+float* g_dxqb = nullptr;
+size_t g_xqb_rows = 0;
+
 void gemv_rows(const Tensor& w, const float* x, float* y) {
+    if ((w.type == T_IQ4_XS || w.type == T_Q6_K) && g_xq) {
+        const int n_in = (int) w.shape[0];
+        k_quant_x<<<n_in / 32, 32>>>(x, g_xq, g_dxq, n_in);
+        if (w.type == T_IQ4_XS)
+            k_gemv_iq4<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
+                                                                                          g_dxq, y, (int) w.shape[1]);
+        else
+            k_gemv_q6<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
+                                                                                         g_dxq, y, (int) w.shape[1]);
+        CK(cudaGetLastError());
+        return;
+    }
     switch (w.type) {
     case T_F32: gemv_t<T_F32>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_F16: gemv_t<T_F16>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
@@ -378,6 +623,177 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     case T_Q5_K: gemv_t<T_Q5_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q6_K: gemv_t<T_Q6_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_IQ4_XS: gemv_t<T_IQ4_XS>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    default:
+        std::fprintf(stderr, "muse-ref: no kernel for ggml type %d\n", w.type);
+        std::exit(1);
+    }
+    CK(cudaGetLastError());
+}
+
+/// The 32 values of chunk `c` of an IQ4_XS row as int8, with their scale (the dp4a gemm and gemv).
+__device__ __forceinline__ void iq4_deq_i(const uint8_t* row, int c, int8_t* wv, float& dl) {
+    const uint8_t* b = row + 136 * (c >> 3);
+    const int ib = c & 7;
+    dl = h2f(ld16(b)) *
+         (float) ((((b[4 + ib / 2] >> (4 * (ib & 1))) & 0xf) | (((ld16(b + 2) >> (2 * ib)) & 3) << 4)) - 32);
+    const uint2* qw2 = (const uint2*) (b + 8 + 16 * ib);
+    const uint2 q0 = qw2[0], q1 = qw2[1];
+    const uint32_t qw[4] = {q0.x, q0.y, q1.x, q1.y};
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t qb = (uint8_t) (qw[j >> 2] >> (8 * (j & 3)));
+        wv[j] = kvalues_iq4nl[qb & 0xf];
+        wv[j + 16] = kvalues_iq4nl[qb >> 4];
+    }
+}
+
+/// The same for a Q6_K chunk: scales per 16 values, so two of them.
+__device__ __forceinline__ void q6_deq_i(const uint8_t* row, int c, int8_t* wv, float& d0, float& d1) {
+    const uint8_t* b = row + 210 * (c >> 3);
+    const int j = c & 7, n = j >> 2, r = j & 3;
+    const uint8_t* ql = b + 64 * n;
+    const uint8_t* qh = b + 128 + 32 * n;
+    const int8_t* sc = (const int8_t*) (b + 192) + 8 * n;
+    const float d = h2f(ld16(b + 208));
+    for (int l = 0; l < 32; ++l) {
+        int q;
+        if (r == 0) q = (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4);
+        else if (r == 1) q = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4);
+        else if (r == 2) q = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+        else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+        wv[l] = (int8_t) (q - 32);
+    }
+    d0 = d * (float) sc[2 * r];
+    d1 = d * (float) sc[2 * r + 1];
+}
+
+/// x as int8 for many rows (the batched gemm): grid = (rows * n / 32) blocks of 32 threads.
+__global__ void k_quant_xb(const float* x, int8_t* q, float* dx, int n) {
+    const size_t c = blockIdx.x;
+    float amax = 0.f;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) amax = fmaxf(amax, fabsf(x[c * 32 + i]));
+    for (int s = 16; s; s >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, s));
+    amax = __shfl_sync(0xffffffffu, amax, 0);
+    if (threadIdx.x == 0) dx[c] = amax / 127.f;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x)
+        q[c * 32 + i] = (int8_t) (amax > 0.f ? lrintf(x[c * 32 + i] * (127.f / amax)) : 0.f);
+}
+
+constexpr int kGemmRows = 32;   // output rows a block of the batched dp4a gemm covers
+constexpr int kGemmToks = 64;   // tokens per block
+
+/// y[t][o] = W[o] . x[t] for IQ4_XS on the int8 dot: 32 weight rows a block in shared, each thread one token and
+/// eight rows of its own (eight independent dp4a chains).  grid = ceil(nt/64) x ceil(n_out/32).
+__global__ void k_gemm_iq4(const uint8_t* W, size_t row_bytes, int n_in, const int8_t* xq, const float* dx, float* y,
+                           int n_out, int nt) {
+    __shared__ int8_t ws[2][kGemmRows][32];
+    __shared__ float wsp[2][kGemmRows];
+    const int o0 = blockIdx.y * kGemmRows, t0 = blockIdx.x * kGemmToks;
+    const int tok = threadIdx.x & 63, r = (threadIdx.x >> 6) * 8;
+    const bool live = t0 + tok < nt;
+    const int nc = n_in / 32;
+    if (threadIdx.x < kGemmRows && o0 + threadIdx.x < n_out)
+        iq4_deq_i(W + (size_t) (o0 + threadIdx.x) * row_bytes, 0, ws[0][threadIdx.x], wsp[0][threadIdx.x]);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int8_t* xbase = xq + (size_t) (t0 + tok) * n_in;
+    const float* dbase = dx + (size_t) (t0 + tok) * nc;
+    for (int c = 0; c < nc; ++c) {
+        __syncthreads();
+        if (threadIdx.x < kGemmRows && o0 + threadIdx.x < n_out && c + 1 < nc)
+            iq4_deq_i(W + (size_t) (o0 + threadIdx.x) * row_bytes, c + 1, ws[(c + 1) & 1][threadIdx.x],
+                      wsp[(c + 1) & 1][threadIdx.x]);
+        if (live) {
+            const uint32_t* xw = (const uint32_t*) (xbase + 32 * c);
+            const float dxt = __ldg(dbase + c);
+            const int b = c & 1;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t* ww = (const uint32_t*) &ws[b][r + i][0];
+                int s = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s = __dp4a((int) ww[j], (int) xw[j], s);
+                acc[i] += wsp[b][r + i] * dxt * (float) s;
+            }
+        }
+    }
+    if (live) {
+        float* yp = y + (size_t) (t0 + tok) * n_out + o0 + r;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (o0 + r + i < n_out) yp[i] = acc[i];
+    }
+}
+
+/// The same for Q6_K.
+__global__ void k_gemm_q6(const uint8_t* W, size_t row_bytes, int n_in, const int8_t* xq, const float* dx, float* y,
+                          int n_out, int nt) {
+    __shared__ int8_t ws[2][kGemmRows][32];
+    __shared__ float ws0[2][kGemmRows], ws1[2][kGemmRows];
+    const int o0 = blockIdx.y * kGemmRows, t0 = blockIdx.x * kGemmToks;
+    const int tok = threadIdx.x & 63, r = (threadIdx.x >> 6) * 8;
+    const bool live = t0 + tok < nt;
+    const int nc = n_in / 32;
+    if (threadIdx.x < kGemmRows && o0 + threadIdx.x < n_out)
+        q6_deq_i(W + (size_t) (o0 + threadIdx.x) * row_bytes, 0, ws[0][threadIdx.x], ws0[0][threadIdx.x],
+                 ws1[0][threadIdx.x]);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int8_t* xbase = xq + (size_t) (t0 + tok) * n_in;
+    const float* dbase = dx + (size_t) (t0 + tok) * nc;
+    for (int c = 0; c < nc; ++c) {
+        __syncthreads();
+        if (threadIdx.x < kGemmRows && o0 + threadIdx.x < n_out && c + 1 < nc)
+            q6_deq_i(W + (size_t) (o0 + threadIdx.x) * row_bytes, c + 1, ws[(c + 1) & 1][threadIdx.x],
+                     ws0[(c + 1) & 1][threadIdx.x], ws1[(c + 1) & 1][threadIdx.x]);
+        if (live) {
+            const uint32_t* xw = (const uint32_t*) (xbase + 32 * c);
+            const float dxt = __ldg(dbase + c);
+            const int b = c & 1;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t* ww = (const uint32_t*) &ws[b][r + i][0];
+                int s0 = 0, s1 = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) s0 = __dp4a((int) ww[j], (int) xw[j], s0);
+#pragma unroll
+                for (int j = 4; j < 8; ++j) s1 = __dp4a((int) ww[j], (int) xw[j], s1);
+                acc[i] += dxt * (ws0[b][r + i] * (float) s0 + ws1[b][r + i] * (float) s1);
+            }
+        }
+    }
+    if (live) {
+        float* yp = y + (size_t) (t0 + tok) * n_out + o0 + r;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (o0 + r + i < n_out) yp[i] = acc[i];
+    }
+}
+
+/// y[t][o] = W[o] . x[t] for nt tokens (x [nt][n_in], y [nt][n_out]); the same dot as a gemv per row.
+void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
+    if ((w.type == T_IQ4_XS || w.type == T_Q6_K) && nt > 1 && g_xqb && (size_t) nt <= g_xqb_rows) {
+        const int n_in = (int) w.shape[0];
+        k_quant_xb<<<nt * (n_in / 32), 32>>>(x, g_xqb, g_dxqb, n_in);
+        const dim3 grid((nt + kGemmToks - 1) / kGemmToks, (int) ((w.shape[1] + kGemmRows - 1) / kGemmRows));
+        if (w.type == T_IQ4_XS)
+            k_gemm_iq4<<<grid, 256>>>(w.d, w.row_bytes, n_in, g_xqb, g_dxqb, y, (int) w.shape[1], nt);
+        else
+            k_gemm_q6<<<grid, 256>>>(w.d, w.row_bytes, n_in, g_xqb, g_dxqb, y, (int) w.shape[1], nt);
+        CK(cudaGetLastError());
+        return;
+    }
+    const dim3 grid((nt + kGemvT - 1) / kGemvT, (int) ((w.shape[1] + kGemvR - 1) / kGemvR));
+    auto go = [&](auto tag) {
+        constexpr int T = decltype(tag)::value;
+        k_gemm<T><<<grid, 256>>>(w.d, w.row_bytes, (int) w.shape[0], x, y, (int) w.shape[1], nt);
+    };
+    switch (w.type) {
+    case T_F32: go(std::integral_constant<int, T_F32>{}); break;
+    case T_F16: go(std::integral_constant<int, T_F16>{}); break;
+    case T_BF16: go(std::integral_constant<int, T_BF16>{}); break;
+    case T_Q8_0: go(std::integral_constant<int, T_Q8_0>{}); break;
+    case T_Q4_K: go(std::integral_constant<int, T_Q4_K>{}); break;
+    case T_Q5_K: go(std::integral_constant<int, T_Q5_K>{}); break;
+    case T_Q6_K: go(std::integral_constant<int, T_Q6_K>{}); break;
+    case T_IQ4_XS: go(std::integral_constant<int, T_IQ4_XS>{}); break;
     default:
         std::fprintf(stderr, "muse-ref: no kernel for ggml type %d\n", w.type);
         std::exit(1);
@@ -504,6 +920,8 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1)
     }
     size_t count = 0;
     uint64_t bytes = 0;
+    CK(cudaMalloc(&g_xq, (size_t) m.n_ff));
+    CK(cudaMalloc(&g_dxq, (size_t) (m.n_ff / 32) * 4));
     std::map<int64_t, size_t> blob_bytes;   // per tiered layer, its FFN blob's size so far
     for (size_t s = 0; s < gm.size(); ++s) {
         const strata::GgufFile& f = gm.shard(s);
@@ -596,6 +1014,9 @@ struct State {
     int ctx = 4096, pos = 0;
     bool kv16 = false;   // the K / V caches are half width (the serve engine's default; the reference keeps f32)
     float *x, *h, *y, *q, *k, *v, *gate, *att, *fg, *fu, *fh, *logits;
+    // the batched-prefill workspace, batch rows of each (unused, one row deep, when the engine prefills per token)
+    int batch = 1;
+    float *xb, *hb, *yb, *qb, *kb, *vb, *gateb, *attb, *fgb, *fub, *fhb;
     std::vector<void*> kc, vc;
     std::vector<int> ring;   // cells per layer (a sliding-window layer keeps its window only); 0 = all ctx positions
 };
@@ -607,8 +1028,10 @@ float* dalloc(size_t n) {
     return p;
 }
 
-void init_state(const Model& m, State& s) {
+void init_state(const Model& m, State& s, int batch = 1) {
     const int N = (int) m.n_embd, FF = (int) m.n_ff, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim;
+    s.batch = std::max(1, batch);
+    const size_t B = (size_t) s.batch;
     s.x = dalloc(N);
     s.h = dalloc(N);
     s.y = dalloc(N);
@@ -621,6 +1044,20 @@ void init_state(const Model& m, State& s) {
     s.fu = dalloc(FF);
     s.fh = dalloc(FF);
     s.logits = dalloc((size_t) m.n_vocab);
+    s.xb = dalloc(B * N);
+    s.hb = dalloc(B * N);
+    s.yb = dalloc(B * N);
+    s.qb = dalloc(B * (size_t) H * D);
+    s.kb = dalloc(B * (size_t) HKV * D);
+    s.vb = dalloc(B * (size_t) HKV * D);
+    s.gateb = dalloc(B * (size_t) H * D);
+    s.attb = dalloc(B * (size_t) H * D);
+    s.fgb = dalloc(B * FF);
+    s.fub = dalloc(B * FF);
+    s.fhb = dalloc(B * FF);
+    CK(cudaMalloc(&g_xqb, B * (size_t) m.n_ff));
+    CK(cudaMalloc(&g_dxqb, B * (size_t) (m.n_ff / 32) * 4));
+    g_xqb_rows = B;
     for (int64_t l = 0; l < m.n_layers; ++l) {
         const bool full = m.swa_layer.empty() ? (l % 4) == 3 : !m.swa_layer[(size_t) l];
         const int ring = full || m.swa <= 0 ? 0 : (int) std::min<int64_t>(s.ctx, m.swa);
@@ -643,26 +1080,34 @@ void init_state(const Model& m, State& s) {
     // the attention row is read in tiles of kTile scores, so only one tile of shared memory is ever needed
     CK(cudaFuncSetAttribute((const void*) k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, kTile * 4));
     CK(cudaFuncSetAttribute((const void*) k_attn16, cudaFuncAttributeMaxDynamicSharedMemorySize, kTile * 4));
+    CK(cudaFuncSetAttribute((const void*) k_attn_b<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, kTile * 4));
+    CK(cudaFuncSetAttribute((const void*) k_attn_b<__half>, cudaFuncAttributeMaxDynamicSharedMemorySize, kTile * 4));
 }
 
 std::string L(int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; }
 
-void embed(const Model& m, State& s, int tok) {
+void embed(const Model& m, int tok, float* dst) {
     const Tensor& e = m.W("token_embd.weight");
     const int N = (int) m.n_embd;
     switch (e.type) {
-    case T_Q8_0: k_row<T_Q8_0><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-    case T_Q4_K: k_row<T_Q4_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-    case T_Q5_K: k_row<T_Q5_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-    case T_Q6_K: k_row<T_Q6_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-    case T_IQ4_XS: k_row<T_IQ4_XS><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-    case T_BF16: k_row<T_BF16><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-    case T_F16: k_row<T_F16><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
+    case T_Q8_0: k_row<T_Q8_0><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_Q4_K: k_row<T_Q4_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_Q5_K: k_row<T_Q5_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_Q6_K: k_row<T_Q6_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_IQ4_XS: k_row<T_IQ4_XS><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_BF16: k_row<T_BF16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_F16: k_row<T_F16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     default:
         std::fprintf(stderr, "muse-ref: token_embd type %d has no row reader\n", e.type);
         std::exit(1);
     }
     CK(cudaGetLastError());
+}
+
+int g_btime = -1;   // MUSE_BTIME=1: the engine reports its sections
+static inline bool btime_on() {
+    if (g_btime < 0) g_btime = std::getenv("MUSE_BTIME") ? 1 : 0;
+    return g_btime > 0;
 }
 
 /// One token through the model at position s.pos; the token's logits in s.logits (skipped, with want_logits false,
@@ -689,16 +1134,28 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         CK(cudaEventRecord(m.sready[sl], m.cstream));
     };
     if (!tl.empty()) prefetch(0);
-    embed(m, s, tok);
+    const bool bt = btime_on();
+    cudaEvent_t ev[5];
+    double tacc[4] = {0, 0, 0, 0};
+    if (bt) for (auto& e : ev) cudaEventCreate(&e);
+    auto seg = [&](int i, int j, int k) {
+        if (!bt) return;
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, ev[i], ev[j]) == cudaSuccess) tacc[k] += ms;
+    };
+    embed(m, tok, s.x);
     k_rms<<<1, kThreads>>>(s.x, nullptr, s.x, N, m.eps);   // the embedding norm
     dump3("embd_norm", -1, s.x);
     for (int64_t l = 0; l < m.n_layers; ++l) {
+        const bool btl = bt && l == m.n_layers - 1;   // one layer's sections stand for all (read after the sync)
+        if (btl) cudaEventRecord(ev[0]);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "attn_norm.weight")), s.h, N, m.eps);
         dump3("attn_norm", (int) l, s.h);
         gemv(m, m.W(L(l, "attn_q.weight")), s.h, s.q);
         gemv(m, m.W(L(l, "attn_k.weight")), s.h, s.k);
         gemv(m, m.W(L(l, "attn_v.weight")), s.h, s.v);
         gemv(m, m.W(L(l, "attn_gate.weight")), s.h, s.gate);
+        if (btl) cudaEventRecord(ev[1]);
         dump3("Qcur", (int) l, s.q);
         dump3("Kcur", (int) l, s.k);
         dump3("Vcur", (int) l, s.v);
@@ -725,11 +1182,13 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             k_attn<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const float*) s.kc[l], (const float*) s.vc[l],
                                               s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
         dump3("attn_raw", (int) l, s.att);
+        if (btl) cudaEventRecord(ev[2]);
         gemv(m, m.W(L(l, "attn_output.weight")), s.att, s.y);
         dump3("attn_out", (int) l, s.y);
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_attention_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         dump3("ffn_inp", (int) l, s.x);
+        if (btl) cudaEventRecord(ev[3]);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "ffn_norm.weight")), s.h, N, m.eps);
         const bool tiered = !tl.empty() && (int64_t) l >= m.hot_ffn;
         const int sl = tiered ? (int) ((size_t) (l - m.hot_ffn) % Model::kSlots) : 0;
@@ -755,6 +1214,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_ffw_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         dump3("l_out", (int) l, s.x);
+        if (btl) cudaEventRecord(ev[4]);
         CK(cudaGetLastError());
     }
     if (want_logits) {
@@ -764,7 +1224,137 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         if (m.softcap > 0.f) k_softcap<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.softcap);
     }
     CK(cudaDeviceSynchronize());
+    if (bt) {
+        seg(0, 1, 0);
+        seg(1, 2, 1);
+        seg(2, 3, 2);
+        seg(3, 4, 3);
+        std::fprintf(stderr, "muse-ref: dtok %d: qkv %.1f attn %.1f out %.1f ffn %.1f ms (%.1f)\n", tok, tacc[0],
+                     tacc[1], tacc[2], tacc[3], tacc[0] + tacc[1] + tacc[2] + tacc[3]);
+    }
     ++s.pos;
+}
+
+struct BTime {
+    cudaEvent_t e[4];
+    BTime() {
+        if (g_btime < 0) g_btime = std::getenv("MUSE_BTIME") ? 1 : 0;
+        if (g_btime) for (auto& x : e) cudaEventCreate(&x);
+    }
+    void mark(int i) { if (g_btime) cudaEventRecord(e[i]); }
+    void report(int n) {
+        if (!g_btime) return;
+        cudaEventSynchronize(e[3]);
+        float a = 0, b = 0, c = 0, t = 0;
+        cudaEventElapsedTime(&a, e[0], e[1]);
+        cudaEventElapsedTime(&b, e[1], e[2]);
+        cudaEventElapsedTime(&c, e[2], e[3]);
+        cudaEventElapsedTime(&t, e[0], e[3]);
+        std::fprintf(stderr, "muse-ref: batch %d rows: %.1f ms total, last layer attn %.2f, ffn %.2f, rest %.2f\n", n,
+                     t, a, b, c);
+    }
+};
+
+/// n tokens at positions s.pos .. s.pos+n-1 in one pass (the batched-prefill form of forward): every projection is
+/// a GEMM over the rows, attention one row at a time against the cache; the last row's logits in s.logits.
+void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_logits = true) {
+    if (n <= 0) return;
+    if (n > s.batch) {
+        std::fprintf(stderr, "muse-ref: forward_batch of %d rows into a %d-row workspace\n", n, s.batch);
+        std::exit(1);
+    }
+    const int N = (int) m.n_embd, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim,
+              FF = (int) m.n_ff;
+    const int B = 256, pos0 = s.pos;
+    std::vector<int64_t> tl;
+    if (m.hot_ffn >= 0)
+        for (int64_t l = m.hot_ffn; l < m.n_layers; ++l) tl.push_back(l);
+    auto off_of = [&](const std::string& nm) { return m.off.find(nm) != m.off.end() ? m.off.find(nm)->second : 0; };
+    auto prefetch = [&](size_t li) {
+        if (li >= tl.size()) return;
+        const int sl = (int) (li % Model::kSlots);
+        CK(cudaStreamWaitEvent(m.cstream, m.sfree[sl], 0));
+        for (const char* nm : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
+            const std::string fn = L(tl[li], nm);
+            const Tensor& w = m.W(fn);
+            CK(cudaMemcpyAsync(m.sbuf[sl] + off_of(fn), w.h, w.bytes(), cudaMemcpyHostToDevice, m.cstream));
+        }
+        CK(cudaEventRecord(m.sready[sl], m.cstream));
+    };
+    if (!tl.empty()) prefetch(0);
+    BTime bt;
+    bt.mark(0);
+    for (int t = 0; t < n; ++t) embed(m, toks[t], s.xb + (size_t) t * N);
+    k_rms<<<n, kThreads>>>(s.xb, nullptr, s.xb, N, m.eps);
+    for (int64_t l = 0; l < m.n_layers; ++l) {
+        k_rms<<<n, kThreads>>>(s.xb, m.F(L(l, "attn_norm.weight")), s.hb, N, m.eps);
+        gemm_rows(m.W(L(l, "attn_q.weight")), s.hb, s.qb, n);
+        gemm_rows(m.W(L(l, "attn_k.weight")), s.hb, s.kb, n);
+        gemm_rows(m.W(L(l, "attn_v.weight")), s.hb, s.vb, n);
+        gemm_rows(m.W(L(l, "attn_gate.weight")), s.hb, s.gateb, n);
+        k_qk_norm_b<<<dim3(H, n), kThreads>>>(s.qb, m.F(L(l, "attn_q_norm.weight")), D, H, m.eps);
+        k_qk_norm_b<<<dim3(HKV, n), kThreads>>>(s.kb, m.F(L(l, "attn_k_norm.weight")), D, HKV, m.eps);
+        k_rope_b<<<dim3(H, n), kThreads>>>(s.qb, D, (int) m.n_rot, H, pos0, m.rope_base);
+        k_rope_b<<<dim3(HKV, n), kThreads>>>(s.kb, D, (int) m.n_rot, HKV, pos0, m.rope_base);
+        const int ring = s.ring[(size_t) l];
+        if (s.kv16)
+            k_append16_b<<<dim3((HKV * D + B - 1) / B, n), B>>>((__half*) s.kc[l], (__half*) s.vc[l], s.kb, s.vb,
+                                                                pos0, HKV, D, ring);
+        else
+            k_append_b<<<dim3((HKV * D + B - 1) / B, n), B>>>((float*) s.kc[l], (float*) s.vc[l], s.kb, s.vb, pos0,
+                                                              HKV, D, ring);
+        const bool full = m.swa_layer.empty() ? (l % 4) == 3 : !m.swa_layer[(size_t) l];
+        const int swa = full || m.swa <= 0 ? 0 : (int) m.swa;
+        const size_t sc_bytes = (size_t) std::min<int64_t>(std::min<int64_t>(swa ? swa : s.pos + n, s.ctx), kTile) * sizeof(float);
+        if (s.kv16)
+            k_attn_b<__half><<<dim3(H, n), kThreads, sc_bytes>>>((const float*) s.qb, (const __half*) s.kc[l],
+                                                                 (const __half*) s.vc[l], s.gateb, s.attb, H, HKV, D,
+                                                                 pos0, swa, ring, 1.0f / sqrtf((float) D));
+        else
+            k_attn_b<float><<<dim3(H, n), kThreads, sc_bytes>>>((const float*) s.qb, (const float*) s.kc[l],
+                                                                (const float*) s.vc[l], s.gateb, s.attb, H, HKV, D,
+                                                                pos0, swa, ring, 1.0f / sqrtf((float) D));
+        gemm_rows(m.W(L(l, "attn_output.weight")), s.attb, s.yb, n);
+        k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_attention_norm.weight")), s.yb, N, m.post_eps);
+        k_add<<<(n * N + B - 1) / B, B>>>(s.xb, s.yb, n * N);
+        if (l + 1 == m.n_layers) bt.mark(1);
+        k_rms<<<n, kThreads>>>(s.xb, m.F(L(l, "ffn_norm.weight")), s.hb, N, m.eps);
+        const bool tiered = !tl.empty() && (int64_t) l >= m.hot_ffn;
+        const int sl = tiered ? (int) ((size_t) (l - m.hot_ffn) % Model::kSlots) : 0;
+        if (tiered) {
+            CK(cudaStreamWaitEvent(nullptr, m.sready[sl], 0));
+            prefetch((size_t) (l - m.hot_ffn) + 1);
+        }
+        auto gv = [&](const char* nm, const float* x, float* y) {
+            if (!tiered) {
+                gemm_rows(m.W(L(l, nm)), x, y, n);
+                return;
+            }
+            const std::string fn = L(l, nm);
+            Tensor r = m.W(fn);
+            r.d = m.sbuf[sl] + off_of(fn);
+            gemm_rows(r, x, y, n);
+        };
+        gv("ffn_gate.weight", s.hb, s.fgb);
+        gv("ffn_up.weight", s.hb, s.fub);
+        k_swiglu<<<(n * FF + B - 1) / B, B>>>(s.fgb, s.fub, s.fhb, n * FF);
+        gv("ffn_down.weight", s.fhb, s.yb);
+        if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
+        k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_ffw_norm.weight")), s.yb, N, m.post_eps);
+        k_add<<<(n * N + B - 1) / B, B>>>(s.xb, s.yb, n * N);
+        if (l + 1 == m.n_layers) bt.mark(2);
+        CK(cudaGetLastError());
+    }
+    bt.mark(3);
+    bt.report(n);
+    if (want_logits) {
+        k_rms<<<1, kThreads>>>(s.xb + (size_t) (n - 1) * N, m.F("output_norm.weight"), s.hb, N, m.eps);
+        gemv_rows(m.W("output.weight"), s.hb, s.logits);
+        k_scale<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.logit_scale);
+        if (m.softcap > 0.f) k_softcap<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.softcap);
+    }
+    CK(cudaDeviceSynchronize());
+    s.pos += n;
 }
 
 std::vector<int> parse_ids(const std::string& s) {

@@ -408,10 +408,8 @@ int serve(const Model& m, const State& state0, int chunk) {
         while (done < r.ids.size()) {
             if (control()) { finish = "cancel"; break; }
             const std::size_t end = std::min(r.ids.size(), done + (std::size_t) chunk);
-            for (; done < end; ++done) {
-                forward(m, s, r.ids[done], done + 1 == r.ids.size());
-                cached.push_back(r.ids[done]);
-            }
+            forward_batch(m, s, r.ids.data() + done, (int) (end - done), end == r.ids.size());
+            for (; done < end; ++done) cached.push_back(r.ids[done]);
             const double elapsed_ms = ms_since(t_prompt);
             std::printf("PP %zu %zu %.0f %.1f\n", done, r.ids.size(), elapsed_ms,
                         1000.0 * (double) (done - reuse) / std::max(1.0, elapsed_ms));
@@ -531,17 +529,71 @@ int run(int argc, char** argv) {
     State s;
     s.ctx = ctx;
     s.kv16 = kv16;
-    init_state(m, s);
+    init_state(m, s, chunk);
     CK(cudaMemGetInfo(&free_b, &total_b));
     std::fprintf(stderr, "strata-muse: ready: %s K / V at %d positions, %.2f GiB free of %.2f GiB\n",
                  kv16 ? "fp16" : "fp32", ctx, (double) free_b / (1 << 30), (double) total_b / (1 << 30));
     if (serve_mode) return serve(m, s, chunk);
+    if (std::getenv("MUSE_GBENCH")) {
+        std::vector<int> nts = {1, 16, 64, 256};
+        std::vector<float> zero((size_t) m.n_ff, 0.02f);
+        CK(cudaMemcpy(s.hb, zero.data(), (size_t) m.n_ff * 4, cudaMemcpyHostToDevice));
+        for (const char* tn : {"blk.0.ffn_gate.weight", "blk.0.ffn_down.weight", "blk.0.attn_q.weight",
+                               "output.weight"}) {
+            const Tensor& w = m.W(tn);
+            float* ydst = std::string(tn) == "output.weight" ? s.logits : s.fg;
+            for (int nt : nts) {
+                if (std::string(tn) == "output.weight" && nt > 1) continue;   // n_vocab rows do not fit the bench buffer
+                const int it = nt == 1 ? 40 : 12;
+                gemm_rows(w, s.hb, nt == 1 ? ydst : s.fgb, nt);
+                CK(cudaDeviceSynchronize());
+                cudaEvent_t a, b;
+                cudaEventCreate(&a);
+                cudaEventCreate(&b);
+                cudaEventRecord(a);
+                for (int i = 0; i < it; ++i) gemm_rows(w, s.hb, nt == 1 ? ydst : s.fgb, nt);
+                cudaEventRecord(b);
+                cudaEventSynchronize(b);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, a, b);
+                ms /= (float) it;
+                const double gb = (double) w.bytes() * ((nt + kGemvT - 1) / kGemvT) / (1 << 30);
+                std::fprintf(stderr, "gbn %-22s nt=%3d %7.2f ms  %6.1f GB/s weight\n", tn, nt, ms, gb / (ms / 1e3));
+            }
+        }
+        for (const char* tn : {"blk.0.ffn_gate.weight", "blk.0.ffn_down.weight", "blk.0.attn_output.weight",
+                               "blk.0.attn_q.weight"}) {
+            const Tensor& w = m.W(tn);
+            float* ydst = std::string(tn) == "output.weight" ? s.logits : s.fg;
+            gemv_rows(w, s.hb, ydst);
+            CK(cudaDeviceSynchronize());
+            cudaEvent_t a, b;
+            cudaEventCreate(&a);
+            cudaEventCreate(&b);
+            cudaEventRecord(a);
+            for (int i = 0; i < 60; ++i) gemv_rows(w, s.hb, ydst);
+            cudaEventRecord(b);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            ms /= 60.f;
+            std::fprintf(stderr, "gbv %-22s %7.3f ms  %6.1f GB/s weight\n", tn, ms, (double) w.bytes() / (1 << 30) / (ms / 1e3));
+        }
+        return 0;
+    }
 
     std::vector<int> ids = parse_ids(tokens_s);
     if (ids.empty()) ids = {200000};
     std::vector<float> lg((size_t) m.n_vocab);
     std::mt19937_64 rng(0);
-    for (size_t i = 0; i < ids.size() && s.pos < s.ctx; ++i) forward(m, s, ids[i], i + 1 == ids.size());
+    {
+        std::size_t i = 0;
+        while (i < ids.size() && s.pos < s.ctx) {
+            const std::size_t n = std::min(ids.size() - i, std::min((std::size_t) chunk, (std::size_t) (s.ctx - s.pos)));
+            forward_batch(m, s, ids.data() + i, (int) n, i + n == ids.size());
+            i += n;
+        }
+    }
     std::vector<int> gen;
     const auto t_dec = std::chrono::steady_clock::now();
     for (int g = 0; g < n_gen && s.pos < s.ctx; ++g) {
