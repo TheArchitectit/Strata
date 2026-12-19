@@ -1095,9 +1095,11 @@ if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeL
   add_subdirectory(src/ling32 ling32)
 endif()
 
-# ---- strata-muse-ref: Muse Glimmer 30B / 1.5-30B (GGUF muse-glimmer) reference path (src/museglimmer, CUDA) ----
-# OFF by default.  The day-one exactness path (one token at a time, the model resident); the engine family track follows.
-option(STRATA_BUILD_MUSE_GLIMMER "Build strata-muse-ref: Muse Glimmer 30B reference path (CUDA)" OFF)
+# ---- Muse Glimmer 30B / 1.5-30B (GGUF muse-glimmer), src/museglimmer, CUDA ----
+# OFF by default.  strata-muse-ref is the exactness path (one token at a time, plain kernels, checked against llama.cpp);
+# strata-muse is the serve engine (GEN / PP / T / DONE on the server's line protocol), and `strata` switches to it for a
+# muse-glimmer model.
+option(STRATA_BUILD_MUSE_GLIMMER "Build strata-muse-ref and strata-muse: Muse Glimmer 30B (CUDA)" OFF)
 if(STRATA_BUILD_MUSE_GLIMMER)
   if(NOT STRATA_ENABLE_CUDA)
     message(FATAL_ERROR "STRATA_BUILD_MUSE_GLIMMER requires STRATA_ENABLE_CUDA=ON")
@@ -1107,6 +1109,17 @@ if(STRATA_BUILD_MUSE_GLIMMER)
   target_include_directories(strata-muse-ref PRIVATE include)
   target_compile_options(strata-muse-ref PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
   target_link_libraries(strata-muse-ref PRIVATE strata_artifact CUDA::cudart)
+  add_library(strata_museglimmer STATIC src/museglimmer/muse_engine.cu)
+  target_include_directories(strata_museglimmer PUBLIC include)
+  target_compile_options(strata_museglimmer PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  target_link_libraries(strata_museglimmer PRIVATE strata_artifact CUDA::cudart)
+  add_executable(strata-muse src/museglimmer/muse_serve_main.cpp)
+  strata_utf8_manifest(strata-muse)
+  target_link_libraries(strata-muse PRIVATE strata_museglimmer CUDA::cudart)
+  if(TARGET strata)
+    target_link_libraries(strata PRIVATE strata_museglimmer)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_MUSE_GLIMMER=1)
+  endif()
 endif()
 
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
