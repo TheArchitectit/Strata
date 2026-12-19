@@ -225,45 +225,63 @@ __global__ void k_append16(__half* kc, __half* vc, const float* k, const float* 
     vc[(size_t) pos * HKV * D + i] = __float2half(v[i]);
 }
 
-/// softmax(q k^T * scale) v for one query head per block (GQA: KV head = head / (H / HKV)) over [p0, pos],
-/// times sigmoid(gate).  A ring is the window cache's cell count (a position lives at p % ring); 0 reads linearly.
-__global__ void k_attn(const float* q, const float* kc, const float* vc, const float* gate, float* out, int H, int HKV,
-                       int D, int pos, int p0, int ctx, int ring, float scale) {
-    extern __shared__ float sc[];
-    __shared__ float sh[kThreads];
-    const int h = blockIdx.x, kvh = h / (H / HKV);
-    const float* qh = q + (size_t) h * D;
-    const int n_pos = pos + 1 - p0;
-    for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
-        const int c = ring ? (p0 + p) % ring : p0 + p;
-        const float* kp = kc + ((size_t) c * HKV + kvh) * D;
-        float s = 0.f;
-        for (int i = 0; i < D; ++i) s += qh[i] * kp[i];
-        sc[p] = s * scale;
-    }
-    __syncthreads();
-    float mx = -INFINITY;
-    for (int p = threadIdx.x; p < n_pos; p += blockDim.x) mx = fmaxf(mx, sc[p]);
-    sh[threadIdx.x] = mx;
+constexpr int kTile = 4096;   // scores per pass: a row is read in tiles of this many positions (online softmax)
+
+__device__ float block_max(float v, float* sh) {
+    sh[threadIdx.x] = v;
     __syncthreads();
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         if ((int) threadIdx.x < s) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + s]);
         __syncthreads();
     }
-    mx = sh[0];
+    const float r = sh[0];
     __syncthreads();
-    float sum = 0.f;
-    for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
-        sc[p] = expf(sc[p] - mx);
-        sum += sc[p];
+    return r;
+}
+
+/// softmax(q k^T * scale) v for one query head per block (GQA: KV head = head / (H / HKV)) over [p0, pos],
+/// times sigmoid(gate).  A row longer than kTile runs online (flash) over tiles; a row that fits one tile is the
+/// plain softmax, in the same arithmetic order.  A ring is the window cache's cell count (a position lives at
+/// p % ring); 0 reads linearly.
+__global__ void k_attn(const float* q, const float* kc, const float* vc, const float* gate, float* out, int H, int HKV,
+                       int D, int pos, int p0, int ctx, int ring, float scale) {
+    extern __shared__ float sc[];   // one tile of scores
+    __shared__ float sh[kThreads];
+    const int h = blockIdx.x, kvh = h / (H / HKV);
+    const float* qh = q + (size_t) h * D;
+    const int n_pos = pos + 1 - p0;
+    const bool has = threadIdx.x < D;
+    float m = -INFINITY, l = 0.f, a = 0.f;   // the running max, the running denominator, this thread's output element
+    for (int beg = 0; beg < n_pos; beg += kTile) {
+        const int n = min(kTile, n_pos - beg);
+        for (int p = threadIdx.x; p < n; p += blockDim.x) {
+            const int c = ring ? (p0 + beg + p) % ring : p0 + beg + p;
+            const float* kp = kc + ((size_t) c * HKV + kvh) * D;
+            float s = 0.f;
+            for (int i = 0; i < D; ++i) s += qh[i] * kp[i];
+            sc[p] = s * scale;
+        }
+        __syncthreads();
+        float mx = -INFINITY;
+        for (int p = threadIdx.x; p < n; p += blockDim.x) mx = fmaxf(mx, sc[p]);
+        mx = block_max(mx, sh);
+        const float nm = fmaxf(m, mx), corr = expf(m - nm);
+        float sum = 0.f;
+        for (int p = threadIdx.x; p < n; p += blockDim.x) {
+            sc[p] = expf(sc[p] - nm);
+            sum += sc[p];
+        }
+        sum = block_sum(sum, sh);
+        if (has) {
+            a *= corr;
+            for (int p = 0; p < n; ++p)
+                a += sc[p] * vc[((size_t) ((ring ? (p0 + beg + p) % ring : p0 + beg + p) * HKV) + kvh) * D + threadIdx.x];
+        }
+        l = l * corr + sum;
+        m = nm;
+        __syncthreads();
     }
-    sum = block_sum(sum, sh);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        float acc = 0.f;
-        for (int p = 0; p < n_pos; ++p)
-            acc += sc[p] * vc[((size_t) ((ring ? (p0 + p) % ring : p0 + p) * HKV) + kvh) * D + i];
-        out[(size_t) h * D + i] = acc / sum * sigm(gate[(size_t) h * D + i]);
-    }
+    if (has) out[(size_t) h * D + threadIdx.x] = a / l * sigm(gate[(size_t) h * D + threadIdx.x]);
 }
 
 __global__ void k_attn16(const float* q, const __half* kc, const __half* vc, const float* gate, float* out, int H,
@@ -273,36 +291,39 @@ __global__ void k_attn16(const float* q, const __half* kc, const __half* vc, con
     const int h = blockIdx.x, kvh = h / (H / HKV);
     const float* qh = q + (size_t) h * D;
     const int n_pos = pos + 1 - p0;
-    for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
-        const int c = ring ? (p0 + p) % ring : p0 + p;
-        const __half* kp = kc + ((size_t) c * HKV + kvh) * D;
-        float s = 0.f;
-        for (int i = 0; i < D; ++i) s += qh[i] * __half2float(kp[i]);
-        sc[p] = s * scale;
-    }
-    __syncthreads();
-    float mx = -INFINITY;
-    for (int p = threadIdx.x; p < n_pos; p += blockDim.x) mx = fmaxf(mx, sc[p]);
-    sh[threadIdx.x] = mx;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if ((int) threadIdx.x < s) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + s]);
+    const bool has = threadIdx.x < D;
+    float m = -INFINITY, l = 0.f, a = 0.f;
+    for (int beg = 0; beg < n_pos; beg += kTile) {
+        const int n = min(kTile, n_pos - beg);
+        for (int p = threadIdx.x; p < n; p += blockDim.x) {
+            const int c = ring ? (p0 + beg + p) % ring : p0 + beg + p;
+            const __half* kp = kc + ((size_t) c * HKV + kvh) * D;
+            float s = 0.f;
+            for (int i = 0; i < D; ++i) s += qh[i] * __half2float(kp[i]);
+            sc[p] = s * scale;
+        }
+        __syncthreads();
+        float mx = -INFINITY;
+        for (int p = threadIdx.x; p < n; p += blockDim.x) mx = fmaxf(mx, sc[p]);
+        mx = block_max(mx, sh);
+        const float nm = fmaxf(m, mx), corr = expf(m - nm);
+        float sum = 0.f;
+        for (int p = threadIdx.x; p < n; p += blockDim.x) {
+            sc[p] = expf(sc[p] - nm);
+            sum += sc[p];
+        }
+        sum = block_sum(sum, sh);
+        if (has) {
+            a *= corr;
+            for (int p = 0; p < n; ++p)
+                a += sc[p] * __half2float(
+                                vc[((size_t) ((ring ? (p0 + beg + p) % ring : p0 + beg + p) * HKV) + kvh) * D + threadIdx.x]);
+        }
+        l = l * corr + sum;
+        m = nm;
         __syncthreads();
     }
-    mx = sh[0];
-    __syncthreads();
-    float sum = 0.f;
-    for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
-        sc[p] = expf(sc[p] - mx);
-        sum += sc[p];
-    }
-    sum = block_sum(sum, sh);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        float acc = 0.f;
-        for (int p = 0; p < n_pos; ++p)
-            acc += sc[p] * __half2float(vc[((size_t) ((ring ? (p0 + p) % ring : p0 + p) * HKV) + kvh) * D + i]);
-        out[(size_t) h * D + i] = acc / sum * sigm(gate[(size_t) h * D + i]);
-    }
+    if (has) out[(size_t) h * D + threadIdx.x] = a / l * sigm(gate[(size_t) h * D + threadIdx.x]);
 }
 
 __global__ void k_swiglu(const float* g, const float* u, float* h, int n) {
@@ -600,11 +621,9 @@ void init_state(const Model& m, State& s) {
     s.fu = dalloc(FF);
     s.fh = dalloc(FF);
     s.logits = dalloc((size_t) m.n_vocab);
-    int max_ext = 0;   // the widest attention row any layer reads: the full layers at ctx, the window layers at swa
     for (int64_t l = 0; l < m.n_layers; ++l) {
         const bool full = m.swa_layer.empty() ? (l % 4) == 3 : !m.swa_layer[(size_t) l];
         const int ring = full || m.swa <= 0 ? 0 : (int) std::min<int64_t>(s.ctx, m.swa);
-        max_ext = std::max(max_ext, ring ? ring : s.ctx);
         void* k = nullptr;
         void* v = nullptr;
         const size_t cells = (size_t) HKV * (size_t) (ring ? ring : s.ctx) * D;
@@ -621,16 +640,9 @@ void init_state(const Model& m, State& s) {
         s.vc.push_back(v);
         s.ring.push_back(ring);
     }
-    // the attention softmax row lives in dynamic shared memory; ask for the widest row once
-    int optin = 0;
-    CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
-    if ((size_t) max_ext * 4 > (size_t) optin) {
-        std::fprintf(stderr, "muse-ref: attention at %d positions needs %d KiB of shared memory, this GPU allows %d\n",
-                     max_ext, max_ext * 4 >> 10, optin >> 10);
-        std::exit(1);
-    }
-    CK(cudaFuncSetAttribute((const void*) k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, max_ext * 4));
-    CK(cudaFuncSetAttribute((const void*) k_attn16, cudaFuncAttributeMaxDynamicSharedMemorySize, max_ext * 4));
+    // the attention row is read in tiles of kTile scores, so only one tile of shared memory is ever needed
+    CK(cudaFuncSetAttribute((const void*) k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, kTile * 4));
+    CK(cudaFuncSetAttribute((const void*) k_attn16, cudaFuncAttributeMaxDynamicSharedMemorySize, kTile * 4));
 }
 
 std::string L(int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; }
@@ -705,7 +717,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
                                                    ring ? s.pos % ring : s.pos, s.ctx, HKV, D);
         const bool full = m.swa_layer.empty() ? (l % 4) == 3 : !m.swa_layer[(size_t) l];
         const int p0 = full ? 0 : (int) std::max<int64_t>(0, (int64_t) s.pos + 1 - m.swa);
-        const size_t sc_bytes = (size_t) (s.pos + 1 - p0) * sizeof(float);
+        const size_t sc_bytes = (size_t) std::min<int64_t>(s.pos + 1 - p0, kTile) * sizeof(float);
         if (s.kv16)
             k_attn16<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const __half*) s.kc[l], (const __half*) s.vc[l],
                                                 s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));

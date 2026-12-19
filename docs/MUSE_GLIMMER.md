@@ -40,14 +40,18 @@ Every row produced the same 16 tokens. The first serialized implementation (copy
 no overlap) measured 3.77 / 2.63 / 2.02 t/s at 48 / 44 / 40; moving to the two-blob pipeline was
 worth ~30%.
 
-## Context is shared-memory bound, not VRAM bound
+## Context is now VRAM bound, not shared-memory bound
 
-The full-attention kernel keeps the whole softmax row of one query head in dynamic shared memory
-(one float per position). sm_89 allows 99 KiB opt-in per block, so the engine tops out at
-**24576 positions** (`cudaDevAttrMaxSharedMemoryPerBlockOptin`), and `strata-muse` refuses a larger
-`--max-context` with the exact numbers rather than failing at the first long launch. Tiering does
-not lift this ceiling — a tiled online-softmax attention would, and that is tracked with the
-batched-prefill work.
+The attention kernel reads a row in tiles of 4096 scores and runs an online (flash) softmax over
+them, so the shared-memory footprint is one tile (16 KiB) no matter how long the row is. A row
+that fits one tile takes the plain softmax in the same arithmetic order as before; longer rows
+rescale the running max and denominator per tile. The online path was validated by rebuilding
+with a 128-position tile (64 tiles per row at ctx 8192) and getting the same greedy output.
+
+What limits context now is the full-attention KV: 13 layers of fp16 K / V at 1 KiB per position,
+plus the 82 MiB of window cells. Verified allocations and decodes: 65536 at `--tier-hot 48`
+(0.77 GiB free), 131072 at 44 (0.75 GiB), 262144 at 36 (0.71 GiB). The pack's nominal million
+tokens does not fit this card: the full-layer KV alone is ~13.6 GiB even before weights.
 
 ## Reproduce
 
