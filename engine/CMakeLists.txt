@@ -1095,6 +1095,20 @@ if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeL
   add_subdirectory(src/ling32 ling32)
 endif()
 
+# ---- strata-muse-ref: Muse Glimmer 30B / 1.5-30B (GGUF muse-glimmer) reference path (src/museglimmer, CUDA) ----
+# OFF by default.  The day-one exactness path (one token at a time, the model resident); the engine family track follows.
+option(STRATA_BUILD_MUSE_GLIMMER "Build strata-muse-ref: Muse Glimmer 30B reference path (CUDA)" OFF)
+if(STRATA_BUILD_MUSE_GLIMMER)
+  if(NOT STRATA_ENABLE_CUDA)
+    message(FATAL_ERROR "STRATA_BUILD_MUSE_GLIMMER requires STRATA_ENABLE_CUDA=ON")
+  endif()
+  add_executable(strata-muse-ref src/museglimmer/muse_ref.cu src/museglimmer/muse_main.cpp)
+  strata_utf8_manifest(strata-muse-ref)
+  target_include_directories(strata-muse-ref PRIVATE include)
+  target_compile_options(strata-muse-ref PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  target_link_libraries(strata-muse-ref PRIVATE strata_artifact CUDA::cudart)
+endif()
+
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
 # OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
 option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA or HIP)" OFF)
