@@ -10,6 +10,7 @@
 #include "muse_impl.cuh"
 
 #include <atomic>
+#include <filesystem>
 #include <condition_variable>
 #include <deque>
 #include <iostream>
@@ -70,6 +71,186 @@ private:
 
 double ms_since(const std::chrono::steady_clock::time_point& t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
+/// A JSON string literal, escaped (tokens carry quotes, backslashes and control bytes).
+std::string json_str(const std::string& s) {
+    std::string o = "\"";
+    for (const unsigned char c : s) {
+        switch (c) {
+        case '"': o += "\\\""; break;
+        case '\\': o += "\\\\"; break;
+        case '\n': o += "\\n"; break;
+        case '\r': o += "\\r"; break;
+        case '\t': o += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char b[8];
+                std::snprintf(b, sizeof b, "\\u%04x", c);
+                o += b;
+            } else {
+                o += (char) c;
+            }
+        }
+    }
+    return o + "\"";
+}
+
+bool write_file(const std::string& path, const std::string& body, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        err = "cannot write " + path;
+        return false;
+    }
+    const bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
+    std::fclose(f);
+    if (!ok) err = "short write to " + path;
+    return ok;
+}
+
+/// The tokenizer facts of the pack's metadata, read whole (the shared GGUF reader samples big string arrays).
+struct TokMeta {
+    std::string pre, tmpl;
+    std::vector<std::string> tokens, merges;
+    std::vector<int64_t> types;
+    int64_t bos = -1, eos = -1;
+};
+
+/// A forward-only reader over a GGUF file's metadata header.
+struct Cur {
+    FILE* f;
+    bool bad = false;
+    template <class T> T rd() {
+        T v{};
+        if (std::fread(&v, 1, sizeof v, f) != sizeof v) bad = true;
+        return v;
+    }
+    std::string str() {
+        const uint64_t n = rd<uint64_t>();
+        if (bad || n > (1u << 26)) {
+            bad = true;
+            return {};
+        }
+        std::string s((size_t) n, '\0');
+        if (n && std::fread(&s[0], 1, (size_t) n, f) != n) bad = true;
+        return s;
+    }
+    void skip(uint64_t n) {
+        if (std::fseek(f, (long) n, SEEK_CUR) != 0) bad = true;
+    }
+};
+
+bool read_tokenizer_meta(const std::string& path, TokMeta& t, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open " + path;
+        return false;
+    }
+    Cur c{f};
+    char magic[4];
+    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "GGUF", 4) != 0) {
+        std::fclose(f);
+        err = path + " is not a GGUF file";
+        return false;
+    }
+    (void) c.rd<uint32_t>();
+    (void) c.rd<uint64_t>();
+    const uint64_t nkv = c.rd<uint64_t>();
+    auto value_size = [](uint32_t ty) -> uint64_t {
+        switch (ty) {
+        case 0: case 1: case 7: return 1;
+        case 2: case 3: return 2;
+        case 4: case 5: case 6: return 4;
+        case 10: case 11: case 12: return 8;
+        default: return 0;   // string / array: walked, not skipped
+        }
+    };
+    for (uint64_t i = 0; i < nkv && !c.bad; ++i) {
+        const std::string k = c.str();
+        const uint32_t ty = c.rd<uint32_t>();
+        if (ty == 9) {
+            const uint32_t et = c.rd<uint32_t>();
+            const uint64_t n = c.rd<uint64_t>();
+            const bool want_tok = k == "tokenizer.ggml.tokens", want_mrg = k == "tokenizer.ggml.merges",
+                       want_ty = k == "tokenizer.ggml.token_type";
+            if (want_tok || want_mrg) {
+                for (uint64_t j = 0; j < n && !c.bad; ++j) {
+                    std::string s = c.str();
+                    if (want_tok) t.tokens.push_back(std::move(s));
+                    else t.merges.push_back(std::move(s));
+                }
+            } else if (want_ty) {
+                for (uint64_t j = 0; j < n && !c.bad; ++j) t.types.push_back((int64_t) c.rd<uint32_t>());
+            } else if (et == 8) {
+                for (uint64_t j = 0; j < n && !c.bad; ++j) (void) c.str();
+            } else {
+                c.skip(n * value_size(et));
+            }
+        } else if (ty == 8) {
+            std::string s = c.str();
+            if (k == "tokenizer.ggml.pre") t.pre = std::move(s);
+            else if (k == "tokenizer.chat_template") t.tmpl = std::move(s);
+        } else if (ty == 4 || ty == 5 || ty == 10 || ty == 11) {
+            const int64_t v = (ty == 4) ? (int64_t) c.rd<uint32_t>() : ty == 5 ? (int64_t) c.rd<int32_t>()
+                               : ty == 10                       ? (int64_t) c.rd<uint64_t>()
+                                                                : c.rd<int64_t>();
+            if (k == "tokenizer.ggml.bos_token_id") t.bos = v;
+            else if (k == "tokenizer.ggml.eos_token_id") t.eos = v;
+        } else if (value_size(ty)) {
+            c.skip(value_size(ty));
+        } else {
+            err = "unsupported metadata value type for " + k;
+            std::fclose(f);
+            return false;
+        }
+    }
+    std::fclose(f);
+    if (c.bad) {
+        err = "truncated metadata in " + path;
+        return false;
+    }
+    return true;
+}
+
+/// `--export-tokenizer MODEL.gguf DIR`: the pack's own tokenizer metadata as serve reads it (vocab.json, merges.txt,
+/// token_type.json, tokenizer.json, chat_template.jinja).
+int export_tokenizer(const std::string& path, const std::string& dir) {
+    std::string err;
+    TokMeta t;
+    if (!read_tokenizer_meta(path, t, err) || t.tokens.empty()) {
+        std::fprintf(stderr, "strata-muse: %s\n", (err.empty() ? "no tokenizer.ggml.tokens" : err).c_str());
+        return 1;
+    }
+    std::string vocab = "{", types = "[";
+    for (size_t i = 0; i < t.tokens.size(); ++i) {
+        if (i) vocab += ',';
+        vocab += json_str(t.tokens[i]) + ":" + std::to_string(i);
+    }
+    vocab += "}";
+    for (size_t i = 0; i < t.types.size(); ++i) types += (i ? "," : "") + std::to_string(t.types[i]);
+    types += "]";
+    std::string merges;
+    for (const std::string& m : t.merges) merges += m + "\n";
+    const std::string cfg = "{\n \"model\": \"gpt2\",\n \"pre\": " + json_str(t.pre.empty() ? "gpt2" : t.pre) +
+                            ",\n \"vocab_size\": " + std::to_string(t.tokens.size()) +
+                            ",\n \"n_merges\": " + std::to_string(t.merges.size()) +
+                            ",\n \"special_ids\": {" +
+                            (t.bos >= 0 ? "\"bos\":" + std::to_string(t.bos) : "") +
+                            (t.bos >= 0 && t.eos >= 0 ? "," : "") +
+                            (t.eos >= 0 ? "\"eos\":" + std::to_string(t.eos) : "") +
+                            "},\n \"add_bos_token\": false,\n \"source\": " +
+                            json_str("Muse Glimmer GGUF metadata") + "\n}\n";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (!write_file(dir + "/vocab.json", vocab, err) || !write_file(dir + "/merges.txt", merges, err) ||
+        !write_file(dir + "/token_type.json", types, err) || !write_file(dir + "/tokenizer.json", cfg, err) ||
+        (!t.tmpl.empty() && !write_file(dir + "/chat_template.jinja", t.tmpl, err))) {
+        std::fprintf(stderr, "strata-muse: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("wrote %s: vocab %zu, merges %zu, token types %zu, template %zu bytes\n", dir.c_str(),
+                t.tokens.size(), t.merges.size(), t.types.size(), t.tmpl.size());
+    return 0;
 }
 
 /// The qwen35 engine's sampler (src/qwen35/q36_engine.cu, sample()): penalties, greedy at temperature 0, else
@@ -280,6 +461,11 @@ int run(int argc, char** argv) {
             }
             return argv[++i];
         };
+        if (a == "--export-tokenizer") {
+            const std::string path = next();
+            const std::string dir = next();
+            return export_tokenizer(path, dir);
+        }
         if (a == "--model" || a == "--native") model_path = next();
         else if (a == "--serve") serve_mode = true;
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());

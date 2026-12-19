@@ -3485,6 +3485,48 @@ class InklingOutputParser(JsonOutputParser):
         return out + super().finish(reason)
 
 
+class MuseOutputParser(JsonOutputParser):
+    """The parser for Muse Glimmer: the template's channels write the reply as ` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`, with a tool call sent to the
+    tool's own name in ATEM spelling (serve/muse_dialect.py).  The reply opens its channel itself, so the base parser starts in content mode; a whole call is translated to the XML form
+    the base parser reads in recovery mode."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import muse_dialect
+        self._dialect = muse_dialect.MuseDialect()
+
+    @property
+    def reasoning_now(self) -> bool:
+        """The model is inside its `to=self` channel (the base parser's own state stays "content": the reasoning is a channel here)."""
+        return self._dialect.in_reasoning
+
+    @property
+    def clean(self) -> bool:
+        return super().clean and not self._dialect.buf and self._dialect.state == "lead"
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        saw = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            else:
+                saw = True
+                out.extend(super().feed(chunk))
+        if not saw:
+            out.extend(super().feed(""))                             # a held call / tag of the base parser is looked at on every feed
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
@@ -3499,4 +3541,6 @@ def parser_for_template(source: str | None):
         return NemochonkOutputParser
     if kind == "inkling2":
         return InklingOutputParser
+    if kind == "muse":
+        return MuseOutputParser
     return JsonOutputParser if kind == "json" else OutputParser
