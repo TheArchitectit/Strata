@@ -269,7 +269,7 @@ int serve(const Model& m, const State& state0, int chunk) {
 
 int run(int argc, char** argv) {
     std::string model_path, tokens_s;
-    int n_gen = 64, ctx = 8192, chunk = 512;
+    int n_gen = 64, ctx = 8192, chunk = 512, tier_hot = -1;
     bool serve_mode = false, kv16 = true;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -290,6 +290,7 @@ int run(int argc, char** argv) {
             const std::string v = next();
             chunk = v == "auto" ? 512 : std::atoi(v.c_str());
         } else if (a == "--gpu") (void) next();   // applied by strata before the switch (CUDA_VISIBLE_DEVICES)
+        else if (a == "--tier-hot") tier_hot = std::atoi(next().c_str());
         else if (a == "--greedy") {}              // --tokens decodes greedily here anyway
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             const std::string v = a == "--kv" ? next() : a.substr(5);
@@ -308,7 +309,7 @@ int run(int argc, char** argv) {
             if (val) ++i;
         } else {
             std::fprintf(stderr, "usage: strata-muse --model GGUF [--max-context 8192] [--kv fp16|fp32] "
-                                 "[--chunk 512]\n       (--serve | --tokens IDS [--n 64])\n");
+                                 "[--tier-hot N] [--chunk 512]\n       (--serve | --tokens IDS [--n 64])\n");
             return 2;
         }
     }
@@ -322,14 +323,18 @@ int run(int argc, char** argv) {
     }
     Model m;
     std::string err;
-    if (!load(model_path, m, err)) {
+    if (!load(model_path, m, err, tier_hot)) {
         std::fprintf(stderr, "strata-muse: %s\n", err.c_str());
         return 1;
     }
     size_t free_b = 0, total_b = 0;
     CK(cudaMemGetInfo(&free_b, &total_b));
-    const size_t kv_bytes = (size_t) m.n_layers * 2 * (size_t) m.n_head_kv * (size_t) ctx * (size_t) m.head_dim *
-                            (kv16 ? 2 : 4);
+    size_t kv_bytes = 0;
+    for (int64_t l = 0; l < m.n_layers; ++l) {
+        const bool full = m.swa_layer.empty() ? (l % 4) == 3 : !m.swa_layer[(size_t) l];
+        const int ring = full || m.swa <= 0 ? 0 : (int) std::min<int64_t>(ctx, m.swa);
+        kv_bytes += 2 * (size_t) m.n_head_kv * (size_t) (ring ? ring : ctx) * (size_t) m.head_dim * (kv16 ? 2 : 4);
+    }
     if (kv_bytes + (size_t) (256 << 20) > free_b) {
         std::fprintf(stderr,
                      "strata-muse: the model leaves %.2f GiB free and the %s K / V caches at %d positions need "
@@ -352,15 +357,17 @@ int run(int argc, char** argv) {
     std::mt19937_64 rng(0);
     for (size_t i = 0; i < ids.size() && s.pos < s.ctx; ++i) forward(m, s, ids[i], i + 1 == ids.size());
     std::vector<int> gen;
+    const auto t_dec = std::chrono::steady_clock::now();
     for (int g = 0; g < n_gen && s.pos < s.ctx; ++g) {
         CK(cudaMemcpy(lg.data(), s.logits, lg.size() * 4, cudaMemcpyDeviceToHost));
         const int best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
         gen.push_back(best);
         forward(m, s, best);
     }
+    const double dec_ms = ms_since(t_dec);
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
-    std::printf("\n");
+    std::printf("\ndecoded %zu tokens, %.2f t/s\n", gen.size(), 1000.0 * (double) gen.size() / std::max(1.0, dec_ms));
     return 0;
 }
 

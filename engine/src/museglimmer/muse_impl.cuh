@@ -226,16 +226,17 @@ __global__ void k_append16(__half* kc, __half* vc, const float* k, const float* 
 }
 
 /// softmax(q k^T * scale) v for one query head per block (GQA: KV head = head / (H / HKV)) over [p0, pos],
-/// times sigmoid(gate).
+/// times sigmoid(gate).  A ring is the window cache's cell count (a position lives at p % ring); 0 reads linearly.
 __global__ void k_attn(const float* q, const float* kc, const float* vc, const float* gate, float* out, int H, int HKV,
-                       int D, int pos, int p0, int ctx, float scale) {
+                       int D, int pos, int p0, int ctx, int ring, float scale) {
     extern __shared__ float sc[];
     __shared__ float sh[kThreads];
     const int h = blockIdx.x, kvh = h / (H / HKV);
     const float* qh = q + (size_t) h * D;
     const int n_pos = pos + 1 - p0;
     for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
-        const float* kp = kc + ((size_t) (p0 + p) * HKV + kvh) * D;
+        const int c = ring ? (p0 + p) % ring : p0 + p;
+        const float* kp = kc + ((size_t) c * HKV + kvh) * D;
         float s = 0.f;
         for (int i = 0; i < D; ++i) s += qh[i] * kp[i];
         sc[p] = s * scale;
@@ -259,20 +260,22 @@ __global__ void k_attn(const float* q, const float* kc, const float* vc, const f
     sum = block_sum(sum, sh);
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float acc = 0.f;
-        for (int p = 0; p < n_pos; ++p) acc += sc[p] * vc[((size_t) (p0 + p) * HKV + kvh) * D + i];
+        for (int p = 0; p < n_pos; ++p)
+            acc += sc[p] * vc[((size_t) ((ring ? (p0 + p) % ring : p0 + p) * HKV) + kvh) * D + i];
         out[(size_t) h * D + i] = acc / sum * sigm(gate[(size_t) h * D + i]);
     }
 }
 
 __global__ void k_attn16(const float* q, const __half* kc, const __half* vc, const float* gate, float* out, int H,
-                         int HKV, int D, int pos, int p0, int ctx, float scale) {
+                         int HKV, int D, int pos, int p0, int ctx, int ring, float scale) {
     extern __shared__ float sc[];
     __shared__ float sh[kThreads];
     const int h = blockIdx.x, kvh = h / (H / HKV);
     const float* qh = q + (size_t) h * D;
     const int n_pos = pos + 1 - p0;
     for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
-        const __half* kp = kc + ((size_t) (p0 + p) * HKV + kvh) * D;
+        const int c = ring ? (p0 + p) % ring : p0 + p;
+        const __half* kp = kc + ((size_t) c * HKV + kvh) * D;
         float s = 0.f;
         for (int i = 0; i < D; ++i) s += qh[i] * __half2float(kp[i]);
         sc[p] = s * scale;
@@ -296,7 +299,8 @@ __global__ void k_attn16(const float* q, const __half* kc, const __half* vc, con
     sum = block_sum(sum, sh);
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float acc = 0.f;
-        for (int p = 0; p < n_pos; ++p) acc += sc[p] * __half2float(vc[((size_t) (p0 + p) * HKV + kvh) * D + i]);
+        for (int p = 0; p < n_pos; ++p)
+            acc += sc[p] * __half2float(vc[((size_t) ((ring ? (p0 + p) % ring : p0 + p) * HKV) + kvh) * D + i]);
         out[(size_t) h * D + i] = acc / sum * sigm(gate[(size_t) h * D + i]);
     }
 }
@@ -323,9 +327,11 @@ __global__ void k_softcap(float* x, int n, float cap) {
 // ------------------------------------------------------------------------------------------------ the model
 struct Tensor {
     const uint8_t* d = nullptr;   // device
+    const uint8_t* h = nullptr;   // pinned host (a tiered tensor: streamed into the scratch before each use)
     int type = -1;
     std::vector<int64_t> shape;
     size_t row_bytes = 0;
+    size_t bytes() const { return row_bytes * (size_t) shape[1]; }
 };
 
 size_t row_bytes_of(int type, int64_t n) {
@@ -334,26 +340,33 @@ size_t row_bytes_of(int type, int64_t n) {
     return (size_t) (n / be) * (size_t) bb;
 }
 
-template <int T> void gemv_t(const Tensor& w, const float* x, float* y) {
-    k_gemv<T><<<(int) w.shape[1], kThreads>>>(w.d, w.row_bytes, (int) w.shape[0], x, y, (int) w.shape[1]);
+struct Model;
+
+template <int T> void gemv_t(const uint8_t* w, size_t row_bytes, int64_t n_in, int64_t n_out, const float* x,
+                             float* y) {
+    k_gemv<T><<<(int) n_out, kThreads>>>(w, row_bytes, (int) n_in, x, y, (int) n_out);
 }
 
-void gemv(const Tensor& w, const float* x, float* y) {
+void gemv_rows(const Tensor& w, const float* x, float* y) {
     switch (w.type) {
-    case T_F32: gemv_t<T_F32>(w, x, y); break;
-    case T_F16: gemv_t<T_F16>(w, x, y); break;
-    case T_BF16: gemv_t<T_BF16>(w, x, y); break;
-    case T_Q8_0: gemv_t<T_Q8_0>(w, x, y); break;
-    case T_Q4_K: gemv_t<T_Q4_K>(w, x, y); break;
-    case T_Q5_K: gemv_t<T_Q5_K>(w, x, y); break;
-    case T_Q6_K: gemv_t<T_Q6_K>(w, x, y); break;
-    case T_IQ4_XS: gemv_t<T_IQ4_XS>(w, x, y); break;
+    case T_F32: gemv_t<T_F32>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_F16: gemv_t<T_F16>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_BF16: gemv_t<T_BF16>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_Q8_0: gemv_t<T_Q8_0>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_Q4_K: gemv_t<T_Q4_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_Q5_K: gemv_t<T_Q5_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_Q6_K: gemv_t<T_Q6_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_IQ4_XS: gemv_t<T_IQ4_XS>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     default:
         std::fprintf(stderr, "muse-ref: no kernel for ggml type %d\n", w.type);
         std::exit(1);
     }
     CK(cudaGetLastError());
 }
+
+/// y = W x.  A tiered tensor's bytes are copied from pinned host memory into the model's scratch first (the same
+/// quantized bytes the resident copy would hold, so the numbers do not change).
+void gemv(const Model& m, const Tensor& w, const float* x, float* y);
 
 /// A 1-D tensor as f32 on the device (F32 as is, BF16/F16 widened at load).
 struct Model {
@@ -363,6 +376,16 @@ struct Model {
     std::vector<char> swa_layer;   // the pack's attention.sliding_window_pattern; empty => every 4th layer full
     std::map<std::string, Tensor> t;
     std::map<std::string, float*> f32;
+    // tiering: the FFN tensors of layers at or past hot_ffn stream from pinned host memory, a whole layer's three
+    // tensors into one of two scratch blobs, so the next layer's copy runs under the current layer's multiplies.
+    static constexpr int kSlots = 2;
+    int64_t hot_ffn = -1;
+    size_t scratch_bytes = 0;                   // per slot (the largest layer's ffn blob)
+    std::map<std::string, size_t> off;          // a tiered tensor's byte offset in its layer's blob
+    uint8_t* sbuf[kSlots] = {};
+    cudaStream_t cstream = nullptr;
+    cudaEvent_t sready[kSlots] = {}, sfree[kSlots] = {};
+    uint64_t tiered_bytes = 0;                  // what one token streams out of host memory
 
     const Tensor& W(const std::string& n) const {
         auto it = t.find(n);
@@ -382,6 +405,20 @@ struct Model {
     }
 };
 
+void gemv(const Model& m, const Tensor& w, const float* x, float* y) {
+    if (!w.h) {
+        gemv_rows(w, x, y);
+        return;
+    }
+    // the pipelined path (forward's FFN) uses the slot ring; this is the one-off fallback
+    CK(cudaStreamSynchronize(m.cstream));
+    CK(cudaMemcpyAsync(m.sbuf[0], w.h, w.bytes(), cudaMemcpyHostToDevice, m.cstream));
+    CK(cudaStreamSynchronize(m.cstream));
+    Tensor r = w;
+    r.d = m.sbuf[0];
+    gemv_rows(r, x, y);
+}
+
 float h2f_host(uint16_t h) {
     const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1f, m = h & 0x3ff;
     if (e == 0) return (s ? -1.f : 1.f) * std::ldexp((float) m, -24);
@@ -400,8 +437,10 @@ int64_t meta_u(const strata::GgufFile& f, const std::string& k, bool& ok) {
     return (int64_t) v->u;
 }
 
-bool load(const std::string& path, Model& m, std::string& err) {
+/// The FFN tensors of layers hot_ffn and past go to pinned host memory (tiering); a negative hot_ffn keeps all resident.
+bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1) {
     const auto t0 = std::chrono::steady_clock::now();
+    m.hot_ffn = hot_ffn;
     const strata::GgufModel gm = strata::GgufModel::open(path);
     const strata::GgufFile& f0 = gm.shard(0);
     if (!strata::check_architecture_muse_glimmer(f0).empty()) {
@@ -444,6 +483,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
     }
     size_t count = 0;
     uint64_t bytes = 0;
+    std::map<int64_t, size_t> blob_bytes;   // per tiered layer, its FFN blob's size so far
     for (size_t s = 0; s < gm.size(); ++s) {
         const strata::GgufFile& f = gm.shard(s);
         for (const strata::TensorInfo& ti : f.tensors()) {
@@ -484,16 +524,49 @@ bool load(const std::string& path, Model& m, std::string& err) {
                 return false;
             }
             uint8_t* d = nullptr;
-            CK(cudaMalloc(&d, nb));
-            CK(cudaMemcpy(d, src, nb, cudaMemcpyHostToDevice));
-            w.d = d;
+            // a tiered tensor (the FFN of a layer at or past hot_ffn): pinned host memory, streamed into the scratch
+            bool cold = false;
+            if (hot_ffn >= 0 && ti.name.rfind("blk.", 0) == 0 && ti.shape.size() >= 2 && ti.shape[1] > 1) {
+                const size_t dot = ti.name.find('.', 4);
+                if (dot != std::string::npos && ti.name.compare(dot, 5, ".ffn_") == 0 &&
+                    std::atol(ti.name.c_str() + 4) >= hot_ffn)
+                    cold = true;
+            }
+            if (cold) {
+                void* h = nullptr;
+                CK(cudaHostAlloc(&h, nb, cudaHostAllocDefault));
+                std::memcpy(h, src, nb);
+                w.h = (const uint8_t*) h;
+                const int64_t l = std::atol(ti.name.c_str() + 4);
+                m.off[ti.name] = blob_bytes[l];
+                blob_bytes[l] += nb;
+                m.scratch_bytes = std::max(m.scratch_bytes, blob_bytes[l]);
+                m.tiered_bytes += nb;
+            } else {
+                CK(cudaMalloc(&d, nb));
+                CK(cudaMemcpy(d, src, nb, cudaMemcpyHostToDevice));
+                w.d = d;
+                bytes += nb;
+            }
             m.t[ti.name] = w;
-            bytes += nb;
             ++count;
         }
     }
-    std::fprintf(stderr, "muse-ref: %s: %zu tensors, %.2f GiB on the GPU in %.1f s\n", path.c_str(), count,
+    if (m.scratch_bytes > 0) {
+        CK(cudaStreamCreateWithFlags(&m.cstream, cudaStreamNonBlocking));
+        for (int i = 0; i < Model::kSlots; ++i) {
+            CK(cudaMalloc(&m.sbuf[i], m.scratch_bytes));
+            CK(cudaEventCreateWithFlags(&m.sready[i], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&m.sfree[i], cudaEventDisableTiming));
+            CK(cudaEventRecord(m.sfree[i], nullptr));
+            CK(cudaEventRecord(m.sready[i], nullptr));
+        }
+    }
+    std::fprintf(stderr, "muse-ref: %s: %zu tensors, %.2f GiB on the GPU%s in %.1f s\n", path.c_str(), count,
                  (double) bytes / (1 << 30),
+                 m.tiered_bytes ? (", " + std::to_string(m.tiered_bytes / (1u << 20)) + " MiB tiered in host memory")
+                                      .c_str()
+                                : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
@@ -503,6 +576,7 @@ struct State {
     bool kv16 = false;   // the K / V caches are half width (the serve engine's default; the reference keeps f32)
     float *x, *h, *y, *q, *k, *v, *gate, *att, *fg, *fu, *fh, *logits;
     std::vector<void*> kc, vc;
+    std::vector<int> ring;   // cells per layer (a sliding-window layer keeps its window only); 0 = all ctx positions
 };
 
 float* dalloc(size_t n) {
@@ -526,10 +600,14 @@ void init_state(const Model& m, State& s) {
     s.fu = dalloc(FF);
     s.fh = dalloc(FF);
     s.logits = dalloc((size_t) m.n_vocab);
+    int max_ext = 0;   // the widest attention row any layer reads: the full layers at ctx, the window layers at swa
     for (int64_t l = 0; l < m.n_layers; ++l) {
+        const bool full = m.swa_layer.empty() ? (l % 4) == 3 : !m.swa_layer[(size_t) l];
+        const int ring = full || m.swa <= 0 ? 0 : (int) std::min<int64_t>(s.ctx, m.swa);
+        max_ext = std::max(max_ext, ring ? ring : s.ctx);
         void* k = nullptr;
         void* v = nullptr;
-        const size_t cells = (size_t) HKV * s.ctx * D;
+        const size_t cells = (size_t) HKV * (size_t) (ring ? ring : s.ctx) * D;
         if (s.kv16) {
             CK(cudaMalloc(&k, cells * 2));
             CK(cudaMalloc(&v, cells * 2));
@@ -541,7 +619,18 @@ void init_state(const Model& m, State& s) {
         }
         s.kc.push_back(k);
         s.vc.push_back(v);
+        s.ring.push_back(ring);
     }
+    // the attention softmax row lives in dynamic shared memory; ask for the widest row once
+    int optin = 0;
+    CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+    if ((size_t) max_ext * 4 > (size_t) optin) {
+        std::fprintf(stderr, "muse-ref: attention at %d positions needs %d KiB of shared memory, this GPU allows %d\n",
+                     max_ext, max_ext * 4 >> 10, optin >> 10);
+        std::exit(1);
+    }
+    CK(cudaFuncSetAttribute((const void*) k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, max_ext * 4));
+    CK(cudaFuncSetAttribute((const void*) k_attn16, cudaFuncAttributeMaxDynamicSharedMemorySize, max_ext * 4));
 }
 
 std::string L(int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; }
@@ -570,16 +659,34 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
     const int N = (int) m.n_embd, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim,
               FF = (int) m.n_ff;
     const int B = 256;
+    // the tiered layers, in order: each layer's three FFN tensors land in one scratch blob, and the next layer's
+    // copy runs under the current layer's multiplies
+    std::vector<int64_t> tl;
+    if (m.hot_ffn >= 0)
+        for (int64_t l = m.hot_ffn; l < m.n_layers; ++l) tl.push_back(l);
+    auto off_of = [&](const std::string& n) { return m.off.find(n) != m.off.end() ? m.off.find(n)->second : 0; };
+    auto prefetch = [&](size_t li) {
+        if (li >= tl.size()) return;
+        const int sl = (int) (li % Model::kSlots);
+        CK(cudaStreamWaitEvent(m.cstream, m.sfree[sl], 0));
+        for (const char* s : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
+            const std::string n = L(tl[li], s);
+            const Tensor& w = m.W(n);
+            CK(cudaMemcpyAsync(m.sbuf[sl] + off_of(n), w.h, w.bytes(), cudaMemcpyHostToDevice, m.cstream));
+        }
+        CK(cudaEventRecord(m.sready[sl], m.cstream));
+    };
+    if (!tl.empty()) prefetch(0);
     embed(m, s, tok);
     k_rms<<<1, kThreads>>>(s.x, nullptr, s.x, N, m.eps);   // the embedding norm
     dump3("embd_norm", -1, s.x);
     for (int64_t l = 0; l < m.n_layers; ++l) {
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "attn_norm.weight")), s.h, N, m.eps);
         dump3("attn_norm", (int) l, s.h);
-        gemv(m.W(L(l, "attn_q.weight")), s.h, s.q);
-        gemv(m.W(L(l, "attn_k.weight")), s.h, s.k);
-        gemv(m.W(L(l, "attn_v.weight")), s.h, s.v);
-        gemv(m.W(L(l, "attn_gate.weight")), s.h, s.gate);
+        gemv(m, m.W(L(l, "attn_q.weight")), s.h, s.q);
+        gemv(m, m.W(L(l, "attn_k.weight")), s.h, s.k);
+        gemv(m, m.W(L(l, "attn_v.weight")), s.h, s.v);
+        gemv(m, m.W(L(l, "attn_gate.weight")), s.h, s.gate);
         dump3("Qcur", (int) l, s.q);
         dump3("Kcur", (int) l, s.k);
         dump3("Vcur", (int) l, s.v);
@@ -589,30 +696,50 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         k_rope<<<HKV, kThreads>>>(s.k, D, (int) m.n_rot, s.pos, m.rope_base);
         dump3("Qcur_rope", (int) l, s.q);
         dump3("Kcur_rope", (int) l, s.k);
+        const int ring = s.ring[(size_t) l];
         if (s.kv16)
-            k_append16<<<(HKV * D + B - 1) / B, B>>>((__half*) s.kc[l], (__half*) s.vc[l], s.k, s.v, s.pos, HKV, D);
+            k_append16<<<(HKV * D + B - 1) / B, B>>>((__half*) s.kc[l], (__half*) s.vc[l], s.k, s.v,
+                                                     ring ? s.pos % ring : s.pos, HKV, D);
         else
-            k_append<<<(HKV * D + B - 1) / B, B>>>((float*) s.kc[l], (float*) s.vc[l], s.k, s.v, s.pos, s.ctx, HKV, D);
+            k_append<<<(HKV * D + B - 1) / B, B>>>((float*) s.kc[l], (float*) s.vc[l], s.k, s.v,
+                                                   ring ? s.pos % ring : s.pos, s.ctx, HKV, D);
         const bool full = m.swa_layer.empty() ? (l % 4) == 3 : !m.swa_layer[(size_t) l];
         const int p0 = full ? 0 : (int) std::max<int64_t>(0, (int64_t) s.pos + 1 - m.swa);
         const size_t sc_bytes = (size_t) (s.pos + 1 - p0) * sizeof(float);
         if (s.kv16)
             k_attn16<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const __half*) s.kc[l], (const __half*) s.vc[l],
-                                                s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, 1.0f / sqrtf((float) D));
+                                                s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
         else
             k_attn<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const float*) s.kc[l], (const float*) s.vc[l],
-                                              s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, 1.0f / sqrtf((float) D));
+                                              s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
         dump3("attn_raw", (int) l, s.att);
-        gemv(m.W(L(l, "attn_output.weight")), s.att, s.y);
+        gemv(m, m.W(L(l, "attn_output.weight")), s.att, s.y);
         dump3("attn_out", (int) l, s.y);
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_attention_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         dump3("ffn_inp", (int) l, s.x);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "ffn_norm.weight")), s.h, N, m.eps);
-        gemv(m.W(L(l, "ffn_gate.weight")), s.h, s.fg);
-        gemv(m.W(L(l, "ffn_up.weight")), s.h, s.fu);
+        const bool tiered = !tl.empty() && (int64_t) l >= m.hot_ffn;
+        const int sl = tiered ? (int) ((size_t) (l - m.hot_ffn) % Model::kSlots) : 0;
+        if (tiered) {
+            CK(cudaStreamWaitEvent(nullptr, m.sready[sl], 0));
+            prefetch((size_t) (l - m.hot_ffn) + 1);
+        }
+        auto gv = [&](const char* s, const float* x, float* y) {
+            if (!tiered) {
+                gemv(m, m.W(L(l, s)), x, y);
+                return;
+            }
+            const std::string n = L(l, s);
+            Tensor r = m.W(n);
+            r.d = m.sbuf[sl] + off_of(n);
+            gemv_rows(r, x, y);
+        };
+        gv("ffn_gate.weight", s.h, s.fg);
+        gv("ffn_up.weight", s.h, s.fu);
         k_swiglu<<<(FF + B - 1) / B, B>>>(s.fg, s.fu, s.fh, FF);
-        gemv(m.W(L(l, "ffn_down.weight")), s.fh, s.y);
+        gv("ffn_down.weight", s.fh, s.y);
+        if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_ffw_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         dump3("l_out", (int) l, s.x);
@@ -620,7 +747,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
     }
     if (want_logits) {
         k_rms<<<1, kThreads>>>(s.x, m.F("output_norm.weight"), s.h, N, m.eps);
-        gemv(m.W("output.weight"), s.h, s.logits);
+        gemv(m, m.W("output.weight"), s.h, s.logits);
         k_scale<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.logit_scale);
         if (m.softcap > 0.f) k_softcap<<<((int) m.n_vocab + B - 1) / B, B>>>(s.logits, (int) m.n_vocab, m.softcap);
     }
