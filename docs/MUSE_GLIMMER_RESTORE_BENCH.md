@@ -49,3 +49,16 @@ The restored engine is not a downgrade: it carries the same optimizations and pr
 - The systemd :8092 service is back on the PR3 binary afterwards.
 
 Note: the launcher tree in `strata-muse15` predates the PR2 Muse caps code; live capability checks must run from the PR2 tree.
+
+## KV snapshot prototype (cross-process resume)
+
+Prototype in the restored engine: `MUSE_KV_SNAPSHOT=<path>` writes the reusable q8 KV cells plus the token sequence after each finished request; `MUSE_KV_RESUME=<path>` preloads it before the first request (checks ctx, layer count, head geometry; refuses a mismatched file). Driver: `muse_kv_snapshot_test.py`.
+
+32,768-token prompt, same token id in both runs (`130`):
+
+| path | wall | engine prompt_ms | snapshot |
+|---|---:|---:|---:|
+| fresh prefill + save | 250.33 s (save adds 0.17 s for 280.7 MB) | 250,255 | 280.7 MB |
+| restart + resume | 0.31 s | 184 ms (last token only) | — |
+
+Scale: a 100k-token conversation snapshot is ~857 MB and restores in roughly half a second, replacing ~13 minutes of prefill. Windowed layers store only their ring; full layers store the prefix actually used. Not wired to the serve protocol yet (env flags, prototype), and the DFlash draft rings are excluded.

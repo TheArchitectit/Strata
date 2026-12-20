@@ -400,6 +400,83 @@ struct Verify {
 } verify;
 #endif
 
+
+// ---- cross-process KV snapshot (prototype: MUSE_KV_SNAPSHOT / MUSE_KV_RESUME) ----
+// A q8/fp16 KV prefix plus the token sequence it holds, so a restarted engine resumes a conversation without
+// re-prefilling.  Only the rows a request can reuse are written: min(n, ring) cells per windowed layer and n for full ones.
+namespace kvsnap {
+constexpr uint32_t kMagic = 0x31534B4D;   // "MKS1"
+constexpr uint32_t kVersion = 1;
+struct Header {
+    uint32_t magic = kMagic, version = kVersion;
+    int32_t ctx = 0, n_layers = 0, n_prompt = 0, oldest_swa = 0, head_dim = 0, n_kv = 0, kv8 = 0, kv16 = 0;
+};
+
+static size_t cell_bytes(int hkv, int d) { return (size_t) kv8_stride(hkv, d); }
+
+// rows the snapshot holds for layer l: full layers keep everything the cache can serve, windowed ones their ring
+static int rows_of(const State& s, size_t l, int n_prompt) {
+    const int ring = s.ring[l];
+    return ring ? std::min(n_prompt, ring) : n_prompt;
+}
+
+static bool save(const char* path, const State& s, int hkv, int d, const std::vector<int32_t>& ids, int oldest_swa) {
+    if (!s.kv8 || s.kv4) { std::fprintf(stderr, "strata-muse: kv snapshot needs --kv q8\n"); return false; }
+    Header h;
+    h.ctx = s.ctx; h.n_layers = (int32_t) s.kc.size(); h.n_prompt = (int32_t) ids.size();
+    h.oldest_swa = oldest_swa; h.head_dim = (int32_t) d; h.n_kv = (int32_t) hkv; h.kv8 = 1;
+    const auto t0 = std::chrono::steady_clock::now();
+    FILE* f = std::fopen(path, "wb");
+    if (!f) { std::fprintf(stderr, "strata-muse: cannot write kv snapshot %s\n", path); return false; }
+    bool ok = std::fwrite(&h, sizeof(h), 1, f) == 1 && std::fwrite(ids.data(), sizeof(int32_t), ids.size(), f) == ids.size();
+    const size_t cb = cell_bytes(hkv, d);
+    std::vector<uint8_t> buf;
+    for (size_t l = 0; ok && l < s.kc.size(); ++l) {
+        const int rows = rows_of(s, l, (int) ids.size());
+        buf.resize((size_t) rows * cb);
+        for (int half = 0; half < 2 && ok; ++half) {
+            if (rows) ok = cudaMemcpy(buf.data(), half ? s.vc[l] : s.kc[l], buf.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (ok) ok = std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
+        }
+    }
+    std::fclose(f);
+    if (ok) std::fprintf(stderr, "strata-muse: kv snapshot wrote %d positions in %.2f s\n", h.n_prompt,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    return ok;
+}
+
+static bool load(const char* path, State& s, int hkv, int d, std::vector<int32_t>& ids, int& oldest_swa) {
+    if (!s.kv8 || s.kv4) { std::fprintf(stderr, "strata-muse: kv resume needs --kv q8\n"); return false; }
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    Header h;
+    bool ok = std::fread(&h, sizeof(h), 1, f) == 1;
+    if (!ok || h.magic != kMagic || h.version != kVersion || h.ctx != s.ctx || h.n_layers != (int) s.kc.size() ||
+        h.head_dim != d || h.n_kv != hkv || !h.kv8 || h.n_prompt <= 0) {
+        std::fprintf(stderr, "strata-muse: kv resume %s does not match this build or model; starting empty\n", path);
+        std::fclose(f);
+        return false;
+    }
+    ids.resize((size_t) h.n_prompt);
+    ok = std::fread(ids.data(), sizeof(int32_t), ids.size(), f) == ids.size();
+    const size_t cb = cell_bytes(hkv, d);
+    std::vector<uint8_t> buf;
+    for (size_t l = 0; ok && l < s.kc.size(); ++l) {
+        const int rows = rows_of(s, l, h.n_prompt);
+        buf.resize((size_t) rows * cb);
+        for (int half = 0; half < 2 && ok; ++half) {
+            if (rows) ok = std::fread(buf.data(), 1, buf.size(), f) == buf.size();
+            if (ok && rows) ok = cudaMemcpy(half ? s.vc[l] : s.kc[l], buf.data(), buf.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+        }
+    }
+    std::fclose(f);
+    if (!ok) { ids.clear(); std::fprintf(stderr, "strata-muse: kv resume %s is truncated; starting empty\n", path); return false; }
+    s.pos = h.n_prompt;
+    oldest_swa = h.oldest_swa;
+    return true;
+}
+}  // namespace kvsnap
+
 int serve(const Model& m, const State& state0, int chunk) {
     // Optional pacing for thermally constrained machines. Include cooling time
     // in reported prefill rates. Do not touch system clocks or fan controls.
@@ -424,6 +501,13 @@ int serve(const Model& m, const State& state0, int chunk) {
     // All windowed layers have the same ring size; full layers have none.
     const int ring = *std::max_element(s.ring.begin(), s.ring.end());
     int oldest_swa = 0;
+    if (const char* resume = std::getenv("MUSE_KV_RESUME")) {
+#ifdef STRATA_MUSE_DFLASH
+        if (g_dflash) std::fprintf(stderr, "strata-muse: kv resume ignores the DFlash draft rings\n");
+#endif
+        if (kvsnap::load(resume, s, (int) m.n_head_kv, (int) m.head_dim, cached, oldest_swa))
+            std::fprintf(stderr, "strata-muse: kv resume %d positions (%zu ids)\n", s.pos, cached.size());
+    }
     const char* cache_env = std::getenv("MUSE_PREFIX_CACHE");
     const bool prefix_cache = cache_env && std::strcmp(cache_env, "1") == 0;
     std::vector<float> cached_rows;
@@ -651,6 +735,11 @@ int serve(const Model& m, const State& state0, int chunk) {
             checkpoints.truncate(0);
         } else if (prefix_cache) {
             cached_rows = std::move(rows);
+        }
+        if (const char* snap = std::getenv("MUSE_KV_SNAPSHOT")) {
+            if (!cached.empty() && std::strcmp(finish, "nonfinite") != 0)
+                if (!kvsnap::save(snap, s, (int) m.n_head_kv, (int) m.head_dim, cached, oldest_swa))
+                    std::fprintf(stderr, "strata-muse: kv snapshot %s not written\n", snap);
         }
         if (quit) return 0;
     }
