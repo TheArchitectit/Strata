@@ -86,3 +86,16 @@ Running the same draft with llama.cpp (server, `-md dflash-kquant.gguf`, CUDA) r
 ### Official drafter loads; acceptance still 0
 
 `ggml-org/Muse-Glimmer-1.5-30B-GGUF` publishes `dflash-...-BF16/Q8_0/Q4_0` and unsloth/meta-models publish variants; the BF16 pack (5.2 GiB) has the full selector set. Two loader fixes were needed for it: `fc.weight` is sliced by its own quant block (BF16 here, Q4_0 in the small pack) instead of assuming Q4_K, and the block projections already accept the pack's type mix. It loads (5164 MiB VRAM at `--tier-hot 24`, ctx 8192) and proposes (92 proposals in a 4096-token run) but the target accepted 0. Debugging the verification path is the next step; the drafter itself is now a real, official one.
+
+### DFlash-2 working: both roster drafters accept
+
+Two bugs caused the 0-acceptance: `project_bf16` used N as the input width and always computed 16 rows (wrong for BF16 attn_output/ffn_down and prompt taps past row 15), and the selector logits skipped the target's logit_scale/softcap so raw logits swamped the selector reranking.
+
+Natural prompt (64 greedy tokens, tier-hot 24, ctx 8192, q8 KV, `--draft-tokens 8`):
+
+| drafter | proposals | accepted | decode t/s | no-drafter t/s |
+|---|---:|---:|---:|---:|
+| ggml-org BF16 | 214 | 36 | 2.58 | 1.24 |
+| unsloth Q8_0 | 206 | 37 | 2.59 | 1.24 |
+
+Output tokens identical with and without the drafter. The 4080's tiered config is slow overall (host FFN), so the 2.1x ratio is what matters; on the resident 52-layer profile the drafter needs ~2.1 GiB free and does not fit beside 14.16 GiB target + q8 KV at 16 GB without tiering.
