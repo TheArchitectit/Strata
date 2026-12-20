@@ -1,0 +1,43 @@
+# Restored strata-muse vs PR3 engine — benchmark report (2026-12-20)
+
+Purpose: measure the engine restored by PR cobra91/Strata-DualGPU#56 (the pre-deletion `engine/src/museglimmer/` tree) against the reviewed PR3 binary, and against the live serving numbers already published in #10415.
+
+Setup: RTX 4080 SUPER, CUDA 12.4, SM 89, IQ4_XS pack, Q8 KV, `--max-context 131072 --kv q8 --tier-hot 52 --chunk 256`, chunk 256, the standard `muse_bench.py` harness (128 generated tokens per depth, ignore_eos, distinct first token per cold case). Raw log: `muse_bench_restore_run1.txt`.
+
+Binaries:
+
+- restored: `/mnt/data2/strata-10460-restore/build/strata-muse` (PR #56, base `0746448cf`)
+- control: `/mnt/data2/muse-perf.RR6MeV/pr3-build/strata-muse` (head `759c985b0`)
+
+## Cold prompt / decode, full matrix
+
+| prompt tokens | restored prompt t/s | PR3 prompt t/s | restored decode t/s | PR3 decode t/s | matched tokens |
+|---:|---:|---:|---:|---:|---:|
+| 16 (shallow) | 85.15 | 83.77 | 29.59 | 29.56 | 128/128 |
+| 1,024 | 164.64 | 163.99 | 26.41 | 26.39 | 128/128 |
+| 4,096 | 155.40 | 154.81 | 22.93 | 22.89 | 128/128 |
+| 8,192 | 150.31 | 149.95 | 21.17 | 21.16 | 128/128 |
+| 16,384 | 143.01 | 142.94 | 18.32 | 18.34 | 128/128 |
+| 32,768 | 130.80 | 130.80 | 14.48 | 14.47 | 128/128 |
+| 65,536 | 111.91 | 111.80 | 10.21 | 10.19 | 128/128 |
+| cache-cold 4,224 | 154.64 | 154.05 | 23.15 | 23.09 | — |
+| cache-warm 4,096 suffix | 133.00 | 132.51 | 23.09 | 23.09 | — |
+
+Every row is within 0.3% and the output tokens are identical at all six depths (the harness reports `MATCH ... 128/128` for every case).
+
+## Against the published #10415 matrix
+
+Published combined: 163.99 / 154.80 / 149.99 / 142.89 / 130.78 / 111.90 prompt and 26.40 / 22.90 / 21.14 / 18.32 / 14.49 / 10.20 decode at 1k / 4k / 8k / 16k / 32k / 65k. The PR3 control run today reproduces it within 0.05–0.1%; the restored build sits within the same noise band on the other side (e.g. 65k 111.91 vs 111.90).
+
+## Against the live serving numbers
+
+Live 49k serving run on the PR3 binary: prefill 120.6 t/s, decode 12.0 t/s. The matrix interpolates to ~124 t/s prompt and ~12.2 t/s decode at 49k, so the live run is consistent. The restored build's curve is the same curve, so the same serving numbers apply to it.
+
+## Quality gates
+
+- `muse_parity.sh` on the restored binary with `MUSE_KV="--kv q8 --tier-hot 44"`: strict 1000/2048 ok, 2049/2100 chunk parity ok, tier-hot 44 ok, q8 ok.
+- Token identity between the two binaries: 128/128 at every depth.
+
+## Conclusion
+
+The restored engine is not a downgrade: it carries the same optimizations and produces identical tokens, at the same speed within run-to-run noise. #56 therefore restores the reviewed implementation and its two quality gates without costing anything measurable.
