@@ -235,17 +235,20 @@ struct DFlash {
         for (int l = 0; l < Layers; ++l)
             if (taps->items[l].num() != 2 + 12 * l || !swa->items[l].num()) fail("unexpected taps or SWA");
 
-        // Split fc into five input slices. Each slice begins on a Q4_K block
+        // Split fc into five input slices. Each slice begins on a quant block
         // boundary, so no dequantization or full-width activation scratch is needed.
-        const uint8_t* src = load("fc.weight", T_Q4_K, {N * Layers, N}, true);
-        const size_t stride = row_bytes_of(T_Q4_K, N);
+        const auto* fc_ti = file.find("fc.weight");
+        if (!fc_ti || fc_ti->shape != std::vector<uint64_t>{N * Layers, N}) fail("missing or incompatible tensor fc.weight");
+        const int fc_type = (int) fc_ti->type;
+        const uint8_t* src = file.tensor_data(*fc_ti);
+        const size_t stride = row_bytes_of(fc_type, N);
         std::vector<uint8_t> slice(stride * N);
         for (int l = 0; l < Layers; ++l) {
             for (int j = 0; j < N; ++j)
                 std::memcpy(slice.data() + j * stride, src + (j * Layers + l) * stride, stride);
             auto* p = alloc<uint8_t>(slice.size());
             CK(cudaMemcpy(p, slice.data(), slice.size(), cudaMemcpyHostToDevice));
-            fuse[l] = Tensor{p, nullptr, T_Q4_K, {N, N}, stride};
+            fuse[l] = Tensor{p, nullptr, fc_type, {N, N}, stride};
             load_any(L(l, "attn_q.weight"), {N, Q});
             load_any(L(l, "attn_k.weight"), {N, KV});
             load_any(L(l, "attn_v.weight"), {N, KV});

@@ -82,3 +82,7 @@ The draft also attends its own history, so a v1 request now ingests the prompt t
 ### Oracle result: llama.cpp also accepts 0 drafts from this pack
 
 Running the same draft with llama.cpp (server, `-md dflash-kquant.gguf`, CUDA) reports `max possible draft: 0` and `draft acceptance = 0.00000 (0 accepted / 39 generated)`. The 0/22 measured in this engine therefore is not a port defect: the old pack does not produce usable drafts under the reference implementation either. CUDA DFlash numbers need a drafter this loader and llama.cpp both accept.
+
+### Official drafter loads; acceptance still 0
+
+`ggml-org/Muse-Glimmer-1.5-30B-GGUF` publishes `dflash-...-BF16/Q8_0/Q4_0` and unsloth/meta-models publish variants; the BF16 pack (5.2 GiB) has the full selector set. Two loader fixes were needed for it: `fc.weight` is sliced by its own quant block (BF16 here, Q4_0 in the small pack) instead of assuming Q4_K, and the block projections already accept the pack's type mix. It loads (5164 MiB VRAM at `--tier-hot 24`, ctx 8192) and proposes (92 proposals in a 4096-token run) but the target accepted 0. Debugging the verification path is the next step; the drafter itself is now a real, official one.
