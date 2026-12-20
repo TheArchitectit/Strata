@@ -135,6 +135,7 @@ struct DFlash {
     float *context, *partial, *x, *h, *y, *dyn, *q, *k, *v, *att, *gate, *up, *ff, *logits, *condition;
     __half *kc[df::Layers], *vc[df::Layers];
     df::Candidate *parts, *top;
+    std::vector<uint16_t> predecessor_host, successor_host;
     bool selector = true;   // DFlash2's selector lattice; a DFlash1 draft (no selector tensors) proposes from the lm-head logits
     int mask_id = 201818;
     int capacity;
@@ -161,9 +162,15 @@ struct DFlash {
         _exit(1);
     }
 
+    static std::vector<uint64_t> trim(std::vector<uint64_t> shape) {
+        while (shape.size() > 1 && shape.back() == 1) shape.pop_back();
+        return shape;
+    }
+    static bool same_shape(const std::vector<uint64_t>& a, std::vector<uint64_t> b) { return trim(a) == trim(std::move(b)); }
+
     const uint8_t* load(const std::string& name, int type, std::vector<uint64_t> shape, bool host = false) {
         const auto* ti = file.find(name);
-        if (!ti || ti->shape != shape || ti->type != (uint32_t) type)
+        if (!ti || !same_shape(ti->shape, shape) || ti->type != (uint32_t) type)
             fail("missing or incompatible tensor " + name);
         const uint8_t* src = file.tensor_data(*ti);
         if (host) return src;
@@ -174,10 +181,27 @@ struct DFlash {
                                row_bytes_of(type, shape[0])};
         return d;
     }
+    // Q8_0 codebook blocks: fp16 scale then 32 int8 values; the selector multiplies in bf16
+    static void dequant_q8_0(const uint8_t* src, uint16_t* dst, size_t count) {
+        for (size_t b = 0; b < count / 32; ++b) {
+            __half h;
+            std::memcpy(&h, src + b * 34, 2);
+            const float scale = __half2float(h);
+            for (int i = 0; i < 32; ++i) {
+                const float v = scale * (float) (int8_t) src[b * 34 + 2 + i];
+                uint32_t bits;
+                std::memcpy(&bits, &v, 4);
+                if ((bits & 0x7fffffffu) > 0x7f800000u) bits = (bits & 0x80000000u) | 0x7fc00000u;
+                bits += 0x7fffu + ((bits >> 16) & 1u);
+                dst[b * 32 + i] = (uint16_t) (bits >> 16);
+            }
+        }
+    }
+
     // the draft's own quant mix: DFlash1 exports use Q6_K where DFlash2 uses Q4_K, and both run on the same kernels
     const uint8_t* load_any(const std::string& name, std::vector<uint64_t> shape) {
         const auto* ti = file.find(name);
-        if (!ti || ti->shape != shape) fail("missing or incompatible tensor " + name);
+        if (!ti || !same_shape(ti->shape, shape)) fail("missing or incompatible tensor " + name);
         const int type = (int) ti->type;
         if (type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_F16 && type != T_BF16 && type != T_Q8_0)
             fail(name + ": unsupported draft type " + ti->type_name());
@@ -238,7 +262,7 @@ struct DFlash {
         // Split fc into five input slices. Each slice begins on a quant block
         // boundary, so no dequantization or full-width activation scratch is needed.
         const auto* fc_ti = file.find("fc.weight");
-        if (!fc_ti || fc_ti->shape != std::vector<uint64_t>{N * Layers, N}) fail("missing or incompatible tensor fc.weight");
+        if (!fc_ti || !same_shape(fc_ti->shape, {N * Layers, N})) fail("missing or incompatible tensor fc.weight");
         const int fc_type = (int) fc_ti->type;
         const uint8_t* src = file.tensor_data(*fc_ti);
         const size_t stride = row_bytes_of(fc_type, N);
@@ -263,7 +287,7 @@ struct DFlash {
                 load(base + "norm.weight", T_F32, {N});
                 if (selector) {
                     load(base + "conv_base", T_F32, {N, 2, 2});
-                    load(base + "conv_proj.weight", T_BF16, {N, 4 * Groups});
+                    load_any(base + "conv_proj.weight", {N, 4 * Groups});
                 }
             }
             kc[l] = alloc<__half>(Ring * KV);
@@ -272,9 +296,29 @@ struct DFlash {
         load("output_norm.weight", T_F32, {N});
         load("enc.output_norm.weight", T_F32, {N});
         if (selector) {
-            load("selector_hidden.weight", T_BF16, {N, Rank});
-            predecessor = (const uint16_t*) load("selector_predecessor.weight", T_BF16, {Rank, Vocab}, true);
-            successor = (const uint16_t*) load("selector_successor.weight", T_BF16, {Rank, Vocab}, true);
+            const auto* hidden = file.find("selector_hidden.weight");
+            if (!hidden || !same_shape(hidden->shape, {N, Rank})) fail("missing or incompatible tensor selector_hidden.weight");
+            load_any("selector_hidden.weight", {N, Rank});
+            auto codebook = [&](const char* name, std::vector<uint16_t>& dst) {
+                const auto* ti = file.find(name);
+                if (!ti || !same_shape(ti->shape, {Rank, Vocab})) fail("missing or incompatible tensor " + std::string(name));
+                dst.resize((size_t) Rank * Vocab);
+                const uint8_t* src = file.tensor_data(*ti);
+                if (ti->type == T_BF16) {
+                    std::memcpy(dst.data(), src, dst.size() * 2);
+                } else if (ti->type == T_F32) {
+                    const float* f = (const float*) src;
+                    for (size_t i = 0; i < dst.size(); ++i) { uint32_t b; std::memcpy(&b, &f[i], 4); dst[i] = (uint16_t) (b >> 16); }
+                } else if (ti->type == T_Q8_0) {
+                    dequant_q8_0(src, dst.data(), dst.size());   // one Q8_0 block per 32 values
+                } else {
+                    fail(std::string(name) + ": unsupported selector codebook type " + ti->type_name());
+                }
+            };
+            codebook("selector_predecessor.weight", predecessor_host);
+            codebook("selector_successor.weight", successor_host);
+            predecessor = predecessor_host.data();
+            successor = successor_host.data();
         } else {
             predecessor = successor = nullptr;
         }
