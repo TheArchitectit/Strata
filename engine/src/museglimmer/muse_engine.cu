@@ -411,11 +411,41 @@ struct Verify {
 // re-prefilling.  Only the rows a request can reuse are written: min(n, ring) cells per windowed layer and n for full ones.
 namespace kvsnap {
 constexpr uint32_t kMagic = 0x31534B4D;   // "MKS1"
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
+// Everything the layout depends on: ctx, the prefill chunk (a windowed layer's ring is min(ctx, swa+chunk-1)), the
+// layer count / head shape, the KV type, and the model itself.
 struct Header {
     uint32_t magic = kMagic, version = kVersion;
-    int32_t ctx = 0, n_layers = 0, n_prompt = 0, oldest_swa = 0, head_dim = 0, n_kv = 0, kv8 = 0, kv16 = 0;
+    int32_t ctx = 0, chunk = 0, n_layers = 0, n_prompt = 0, oldest_swa = 0, head_dim = 0, n_kv = 0;
+    int32_t kv8 = 0, kv16 = 0, kv4 = 0;
+    uint64_t model_fingerprint = 0;
 };
+
+static uint64_t fnv1a(uint64_t h, const void* p, size_t n) {
+    const auto* b = (const uint8_t*) p;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint64_t model_fingerprint = 0;
+
+/// The pack the caches were built for, as general.name and the GGUF file size under FNV-1a (0 when unknown).
+static void set_model(const std::string& path) {
+    std::error_code ec;
+    const uint64_t size = (uint64_t) std::filesystem::file_size(path, ec);
+    if (ec) return;
+    std::string name;
+    try {
+        strata::GgufFile f(path);
+        if (const strata::MetaValue* v = f.get("general.name")) name = v->s;
+    } catch (...) {
+        return;
+    }
+    model_fingerprint = fnv1a(fnv1a(1469598103934665603ull, name.data(), name.size()), &size, sizeof(size));
+}
 
 static size_t cell_bytes(int hkv, int d) { return (size_t) kv8_stride(hkv, d); }
 
@@ -427,11 +457,19 @@ static int rows_of(const State& s, size_t l, int n_prompt) {
 
 static bool save(const char* path, const State& s, int hkv, int d, const std::vector<int32_t>& ids, int oldest_swa) {
     if (!s.kv8 || s.kv4) { std::fprintf(stderr, "strata-muse: kv snapshot needs --kv q8\n"); return false; }
+    if (!model_fingerprint) {
+        std::fprintf(stderr, "strata-muse: kv snapshot needs the model's general.name and file size; not writing\n");
+        return false;
+    }
     Header h;
-    h.ctx = s.ctx; h.n_layers = (int32_t) s.kc.size(); h.n_prompt = (int32_t) ids.size();
-    h.oldest_swa = oldest_swa; h.head_dim = (int32_t) d; h.n_kv = (int32_t) hkv; h.kv8 = 1;
+    h.ctx = s.ctx; h.chunk = s.batch; h.n_layers = (int32_t) s.kc.size(); h.n_prompt = (int32_t) ids.size();
+    h.oldest_swa = oldest_swa; h.head_dim = (int32_t) d; h.n_kv = (int32_t) hkv;
+    h.kv8 = s.kv8 ? 1 : 0; h.kv16 = s.kv16 ? 1 : 0; h.kv4 = s.kv4 ? 1 : 0;
+    h.model_fingerprint = model_fingerprint;
     const auto t0 = std::chrono::steady_clock::now();
-    FILE* f = std::fopen(path, "wb");
+    // Write beside the snapshot and rename it in: a crash mid-write leaves the previous snapshot intact.
+    const std::string tmp = std::string(path) + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) { std::fprintf(stderr, "strata-muse: cannot write kv snapshot %s\n", path); return false; }
     bool ok = std::fwrite(&h, sizeof(h), 1, f) == 1 && std::fwrite(ids.data(), sizeof(int32_t), ids.size(), f) == ids.size();
     const size_t cb = cell_bytes(hkv, d);
@@ -444,20 +482,38 @@ static bool save(const char* path, const State& s, int hkv, int d, const std::ve
             if (ok) ok = std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
         }
     }
-    std::fclose(f);
-    if (ok) std::fprintf(stderr, "strata-muse: kv snapshot wrote %d positions in %.2f s\n", h.n_prompt,
-                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    return ok;
+    if (ok) ok = std::fflush(f) == 0;
+    if (std::fclose(f) != 0) ok = false;
+    if (ok) {
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        ok = !ec;
+    }
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);   // never leave a partial snapshot behind
+        std::fprintf(stderr, "strata-muse: cannot write kv snapshot %s (removed the temporary)\n", path);
+        return false;
+    }
+    std::fprintf(stderr, "strata-muse: kv snapshot wrote %d positions in %.2f s\n", h.n_prompt,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    return true;
 }
 
 static bool load(const char* path, State& s, int hkv, int d, std::vector<int32_t>& ids, int& oldest_swa) {
     if (!s.kv8 || s.kv4) { std::fprintf(stderr, "strata-muse: kv resume needs --kv q8\n"); return false; }
     FILE* f = std::fopen(path, "rb");
-    if (!f) return false;
+    if (!f) {
+        std::fprintf(stderr, "strata-muse: kv resume %s: cannot open; starting empty\n", path);
+        return false;
+    }
     Header h;
     bool ok = std::fread(&h, sizeof(h), 1, f) == 1;
-    if (!ok || h.magic != kMagic || h.version != kVersion || h.ctx != s.ctx || h.n_layers != (int) s.kc.size() ||
-        h.head_dim != d || h.n_kv != hkv || !h.kv8 || h.n_prompt <= 0) {
+    // Reject before ids is resized: a corrupt header must not ask for an arbitrary allocation.
+    if (!ok || h.magic != kMagic || h.version != kVersion || h.ctx != s.ctx || h.chunk != s.batch ||
+        h.n_layers != (int) s.kc.size() || h.head_dim != d || h.n_kv != hkv || h.kv8 != (s.kv8 ? 1 : 0) ||
+        h.kv16 != (s.kv16 ? 1 : 0) || h.kv4 != (s.kv4 ? 1 : 0) || !model_fingerprint ||
+        h.model_fingerprint != model_fingerprint || h.n_prompt <= 0 || h.n_prompt > s.ctx) {
         std::fprintf(stderr, "strata-muse: kv resume %s does not match this build or model; starting empty\n", path);
         std::fclose(f);
         return false;
@@ -508,7 +564,11 @@ int serve(const Model& m, const State& state0, int chunk) {
     int oldest_swa = 0;
     if (const char* resume = std::getenv("MUSE_KV_RESUME")) {
 #ifdef STRATA_MUSE_DFLASH
-        if (g_dflash) std::fprintf(stderr, "strata-muse: kv resume ignores the DFlash draft rings\n");
+        // The draft's rings are not in the snapshot, and the first request's span.rewind would drop the resume anyway.
+        if (g_dflash)
+            std::fprintf(stderr, "strata-muse: kv resume is discarded on the first request while --dflash is loaded "
+                                 "(draft rings are not saved)\n");
+        else
 #endif
         if (kvsnap::load(resume, s, (int) m.n_head_kv, (int) m.head_dim, cached, oldest_swa))
             std::fprintf(stderr, "strata-muse: kv resume %d positions (%zu ids)\n", s.pos, cached.size());
@@ -855,6 +915,7 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-muse: %s\n", err.c_str());
         return 1;
     }
+    kvsnap::set_model(model_path);   // the fingerprint a KV snapshot is checked against
     if (!serve_mode && std::getenv("MUSE_RAW")) {   // read-only walk of the weights: the bandwidth floor per tensor
         for (const char* nm : {"blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight",
                                "blk.0.attn_q.weight", "output.weight"}) {

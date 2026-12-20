@@ -13,20 +13,28 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
+
+namespace {
+// A fatal error may be raised while the stdin reader thread holds a stdio lock, so exit() (which flushes and
+// waits on those locks) can hang.  Report, flush our own message, and leave without running static destructors.
+[[noreturn]] inline void muse_abort(const char* file, int line, const char* what) {
+    std::fprintf(stderr, "strata-muse: %s:%d: %s\n", file, line, what);
+    std::fflush(stderr);
+    _exit(1);
+}
+} // namespace
 
 #define CK(x)                                                                  \
     do {                                                                       \
         const cudaError_t e_ = (x);                                            \
-        if (e_ != cudaSuccess) {                                               \
-            std::fprintf(stderr, "strata-muse: %s:%d: %s\n", __FILE__, __LINE__,  \
-                         cudaGetErrorString(e_));                              \
-            std::exit(1);                                                      \
-        }                                                                      \
+        if (e_ != cudaSuccess) muse_abort(__FILE__, __LINE__, cudaGetErrorString(e_)); \
     } while (0)
 
 #ifdef STRATA_MUSE_CPU_FFN
@@ -988,8 +996,7 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     }
     if (w.type == T_IQ4_XS && g_iq4rp) {
         // the generic kernels read the standard 136-byte block layout: a repacked tensor would decode as garbage
-        std::fprintf(stderr, "strata-muse: an IQ4_XS tensor in the row-split layout needs the dp4a scratch\n");
-        std::exit(1);
+        muse_abort(__FILE__, __LINE__, "an IQ4_XS tensor in the row-split layout needs the dp4a scratch");
     }
     switch (w.type) {
     case T_F32: gemv_t<T_F32>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
@@ -1001,8 +1008,9 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     case T_Q6_K: gemv_t<T_Q6_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_IQ4_XS: gemv_t<T_IQ4_XS>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     default:
-        std::fprintf(stderr, "strata-muse: no kernel for ggml type %d\n", w.type);
-        std::exit(1);
+        char what[64];
+        std::snprintf(what, sizeof what, "no kernel for ggml type %d", w.type);
+        muse_abort(__FILE__, __LINE__, what);
     }
     CK(cudaGetLastError());
 }
@@ -1176,8 +1184,7 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     }
     const dim3 grid((nt + kGemvT - 1) / kGemvT, (int) ((w.shape[1] + kGemvR - 1) / kGemvR));
     if (w.type == T_IQ4_XS && g_iq4rp) {
-        std::fprintf(stderr, "strata-muse: an IQ4_XS tensor in the row-split layout needs the dp4a batched scratch\n");
-        std::exit(1);
+        muse_abort(__FILE__, __LINE__, "an IQ4_XS tensor in the row-split layout needs the dp4a batched scratch");
     }
     auto go = [&](auto tag) {
         constexpr int T = decltype(tag)::value;
@@ -1193,8 +1200,9 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     case T_Q6_K: go(std::integral_constant<int, T_Q6_K>{}); break;
     case T_IQ4_XS: go(std::integral_constant<int, T_IQ4_XS>{}); break;
     default:
-        std::fprintf(stderr, "strata-muse: no kernel for ggml type %d\n", w.type);
-        std::exit(1);
+        char what[64];
+        std::snprintf(what, sizeof what, "no kernel for ggml type %d", w.type);
+        muse_abort(__FILE__, __LINE__, what);
     }
     CK(cudaGetLastError());
 }
@@ -1232,16 +1240,16 @@ struct Model {
     const Tensor& W(const std::string& n) const {
         auto it = t.find(n);
         if (it == t.end()) {
-            std::fprintf(stderr, "muse-ref: missing tensor %s\n", n.c_str());
-            std::exit(1);
+            const std::string what = "muse-ref: missing tensor " + n;
+            muse_abort(__FILE__, __LINE__, what.c_str());
         }
         return it->second;
     }
     const float* F(const std::string& n) const {
         auto it = f32.find(n);
         if (it == f32.end()) {
-            std::fprintf(stderr, "muse-ref: missing vector %s\n", n.c_str());
-            std::exit(1);
+            const std::string what = "muse-ref: missing vector " + n;
+            muse_abort(__FILE__, __LINE__, what.c_str());
         }
         return it->second;
     }
@@ -1613,8 +1621,9 @@ void embed(const Model& m, int tok, float* dst) {
     case T_BF16: k_row<T_BF16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_F16: k_row<T_F16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     default:
-        std::fprintf(stderr, "muse-ref: token_embd type %d has no row reader\n", e.type);
-        std::exit(1);
+        char what[64];
+        std::snprintf(what, sizeof what, "muse-ref: token_embd type %d has no row reader", e.type);
+        muse_abort(__FILE__, __LINE__, what);
     }
     CK(cudaGetLastError());
 }
@@ -1775,8 +1784,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             const auto& down = m.W(L(l, "ffn_down.weight"));
             if (gate.type != T_Q4_K || up.type != T_Q4_K || down.type != T_Q4_K ||
                 !gate.h || !up.h || !down.h || N % 256 || FF % 256) {
-                std::fprintf(stderr, "MUSE_CPU_FFN requires block-aligned Q4_K weights\n");
-                std::exit(1);
+                muse_abort(__FILE__, __LINE__, "MUSE_CPU_FFN requires block-aligned Q4_K weights");
             }
             std::vector<float> x(N), y(N);
             CK(cudaMemcpy(x.data(), s.h, N*sizeof(float), cudaMemcpyDeviceToHost));
@@ -1873,8 +1881,9 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
                    const float **image_rows = nullptr) {
     if (n <= 0) return;
     if (n > s.batch) {
-        std::fprintf(stderr, "muse-ref: forward_batch of %d rows into a %d-row workspace\n", n, s.batch);
-        std::exit(1);
+        char what[96];
+        std::snprintf(what, sizeof what, "muse-ref: forward_batch of %d rows into a %d-row workspace", n, s.batch);
+        muse_abort(__FILE__, __LINE__, what);
     }
     const int N = (int) m.n_embd, H = (int) m.n_head, HKV = (int) m.n_head_kv, D = (int) m.head_dim,
               FF = (int) m.n_ff;

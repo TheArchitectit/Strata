@@ -1,0 +1,29 @@
+strata-muse: /mnt/data2/AI/Models/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf: 731 tensors, 14.16 GiB on the GPU in 7.3 s
+strata-muse: ready: q8 K / V at 131072 positions, 0.24 GiB free of 15.81 GiB
+RESULT build shallow size=16 generated=128 prompt_tps=85.15 decode_tps=29.59 prompt_ms=187.9 decode_ms=4326.3
+RESULT build cache-cold size=4224 generated=1 prompt_tps=154.64 decode_tps=23.15 prompt_ms=27314.4 decode_ms=43.2
+RESULT build cache-warm-4096 size=4224 generated=1 prompt_tps=133.00 decode_tps=23.09 prompt_ms=962.4 decode_ms=43.3
+RESULT build depth-1024 size=1024 generated=128 prompt_tps=164.64 decode_tps=26.41 prompt_ms=6219.5 decode_ms=4847.4
+RESULT build depth-4096 size=4096 generated=128 prompt_tps=155.40 decode_tps=22.93 prompt_ms=26358.1 decode_ms=5581.8
+RESULT build depth-8192 size=8192 generated=128 prompt_tps=150.31 decode_tps=21.17 prompt_ms=54499.5 decode_ms=6047.1
+RESULT build depth-16384 size=16384 generated=128 prompt_tps=143.01 decode_tps=18.32 prompt_ms=114565.3 decode_ms=6985.3
+RESULT build depth-32768 size=32768 generated=128 prompt_tps=130.80 decode_tps=14.48 prompt_ms=250519.5 decode_ms=8838.3
+RESULT build depth-65536 size=65536 generated=128 prompt_tps=111.91 decode_tps=10.21 prompt_ms=585623.1 decode_ms=12536.0
+strata-muse: /mnt/data2/AI/Models/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf: 731 tensors, 14.16 GiB on the GPU in 7.3 s
+strata-muse: ready: q8 K / V at 131072 positions, 0.24 GiB free of 15.81 GiB
+RESULT pr3-build shallow size=16 generated=128 prompt_tps=83.77 decode_tps=29.56 prompt_ms=191.0 decode_ms=4330.6
+MATCH pr3-build shallow 128/128
+RESULT pr3-build cache-cold size=4224 generated=1 prompt_tps=154.05 decode_tps=23.09 prompt_ms=27419.4 decode_ms=43.3
+RESULT pr3-build cache-warm-4096 size=4224 generated=1 prompt_tps=132.51 decode_tps=23.09 prompt_ms=966.0 decode_ms=43.3
+RESULT pr3-build depth-1024 size=1024 generated=128 prompt_tps=163.99 decode_tps=26.39 prompt_ms=6244.3 decode_ms=4849.6
+MATCH pr3-build depth-1024 128/128
+RESULT pr3-build depth-4096 size=4096 generated=128 prompt_tps=154.81 decode_tps=22.89 prompt_ms=26458.5 decode_ms=5592.4
+MATCH pr3-build depth-4096 128/128
+RESULT pr3-build depth-8192 size=8192 generated=128 prompt_tps=149.95 decode_tps=21.16 prompt_ms=54633.0 decode_ms=6047.9
+MATCH pr3-build depth-8192 128/128
+RESULT pr3-build depth-16384 size=16384 generated=128 prompt_tps=142.94 decode_tps=18.34 prompt_ms=114620.5 decode_ms=6979.5
+MATCH pr3-build depth-16384 128/128
+RESULT pr3-build depth-32768 size=32768 generated=128 prompt_tps=130.80 decode_tps=14.47 prompt_ms=250511.0 decode_ms=8847.4
+MATCH pr3-build depth-32768 128/128
+RESULT pr3-build depth-65536 size=65536 generated=128 prompt_tps=111.80 decode_tps=10.19 prompt_ms=586210.8 decode_ms=12561.2
+MATCH pr3-build depth-65536 128/128

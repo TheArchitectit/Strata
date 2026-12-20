@@ -158,10 +158,9 @@ struct DFlash {
     }
 
     [[noreturn]] static void fail(const std::string& msg) {
-        // The stdin reader thread may hold a stdio lock; exit() would flush and wait on it forever.
-        std::fprintf(stderr, "strata-muse: DFlash: %s\n", msg.c_str());
-        std::fflush(stderr);
-        _exit(1);
+        // muse_abort avoids the exit()-time stdio deadlock; the stdin reader thread may hold a lock.
+        const std::string what = "DFlash: " + msg;
+        muse_abort(__FILE__, __LINE__, what.c_str());
     }
 
     static std::vector<uint64_t> trim(std::vector<uint64_t> shape) {
@@ -417,14 +416,23 @@ struct DFlash {
 
     // DFlash1 conditions on its own attention history, so the prompt must pass through the block once.  Feed it in
     // blocks of Block positions, exactly the layout a proposal uses; x rows past rows are discarded rows.
-    void ingest(const std::vector<int32_t>& ids, int pos0) {
+    void ingest(const std::vector<int32_t>& ids, int pos0, const std::function<bool()>& cancel = nullptr) {
         if (selector) return;
         using namespace df;
         for (size_t off = 0; off < ids.size(); off += Block) {
+            if (cancel && cancel()) return;
             const int rows = (int) std::min<size_t>(Block, ids.size() - off);
-            for (int t = 0; t < Block; ++t)
-                embed(target, ids[off + std::min<size_t>(t, rows - 1)], x + (size_t) t * N);
-            layers((int) off + pos0, rows);
+            for (int t = 0; t < Block; ++t) {
+                // read_images rewrites image placeholders to -1, and embed(-1) would index the row before
+                // token_embd.  Substitute mask_id; the target's own embeddings for those positions are not
+                // visible here, so this is an approximation.
+                const int32_t id = ids[off + std::min<size_t>(t, rows - 1)];
+                embed(target, id < 0 ? mask_id : id, x + (size_t) t * N);
+            }
+            // Pass Block, not rows: attend() reads the full Block, so every ring cell must be written even
+            // when this is a short final block.  The padding rows are embedded, and the first propose
+            // overwrites their cells.
+            layers((int) off + pos0, Block);
         }
         span.end = pos0 + (int) ids.size();
     }
