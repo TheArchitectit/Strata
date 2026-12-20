@@ -307,6 +307,7 @@ struct DFlash {
 
     void tap(int layer, const float* residual, int pos, int n) {
         using namespace df;
+        if (!selector) return;   // DFlash1 conditions on its own attention history, not on target taps
         // GGUF names the *input* of the next layer. We see the current layer's output.
         if (layer < 1 || layer > 49 || (layer - 1) % 12) return;
         const int part = (layer - 1) / 12;
@@ -334,33 +335,23 @@ struct DFlash {
         return f;
     }
 
-    std::vector<int> propose(int anchor, int pos, int requested) {
+    void layers(int pos, int rows) {
         using namespace df;
-        if (anchor < 0 || anchor >= Vocab || pos < 0 || pos != span.end)
-            fail("invalid anchor or rewind");
-        const int count = std::min<int>(Block - 1, requested);
-        if (count < 1) return {};
-        // Rejected target suffix and old mask rows are overwritten in the ring.
-        // Never shorten the mask block: attention inside the block is bidirectional.
-        span.record(pos + Block);  // mask writes extend beyond the verified positions
-        embed(target, anchor, x);
-        embed(target, 201818, x + N);
-        repeat_mask<<<(Block - 2) * N / 256, 256>>>(x);
-        auto enter = [&](const std::string& base) {
-            if (!selector) { k_rms<<<Block, kThreads>>>(x, norm(base + "norm.weight"), y, N, Eps); return; }
-            k_rms<<<Block, kThreads>>>(x, norm(base + "norm.weight"), h, N, Eps);
-            project(base + "conv_proj.weight", h, dyn);
-            conv<<<Block * N / 256, 256>>>(h, norm(base + "conv_base"), dyn, y, 0);
-        };
-        auto leave = [&](const std::string& base) {
-            if (!selector) { k_add<<<Block * N / 256, 256>>>(x, h, Block * N); return; }
-            conv<<<Block * N / 256, 256>>>(h, norm(base + "conv_base"), dyn, y, 1);
-            k_add<<<Block * N / 256, 256>>>(x, y, Block * N);
-        };
         for (int l = 0; l < Layers; ++l) {
+            auto enter = [&](const std::string& base) {
+                if (!selector) { k_rms<<<Block, kThreads>>>(x, norm(base + "norm.weight"), y, N, Eps); return; }
+                k_rms<<<Block, kThreads>>>(x, norm(base + "norm.weight"), h, N, Eps);
+                project(base + "conv_proj.weight", h, dyn);
+                conv<<<Block * N / 256, 256>>>(h, norm(base + "conv_base"), dyn, y, 0);
+            };
+            auto leave = [&](const std::string& base) {
+                if (!selector) { k_add<<<Block * N / 256, 256>>>(x, h, Block * N); return; }
+                conv<<<Block * N / 256, 256>>>(h, norm(base + "conv_base"), dyn, y, 1);
+                k_add<<<Block * N / 256, 256>>>(x, y, Block * N);
+            };
             enter(L(l, "attn_"));
             project(L(l, "attn_q.weight"), y, q);
-            append(l, y, pos, Block);
+            append(l, y, pos, rows);
             k_qk_norm_b<<<dim3(H, Block), kThreads>>>(q, norm(L(l, "attn_q_norm.weight")), D, H, Eps);
             neox<<<dim3(H, Block), D / 2>>>(q, pos);
             attend<<<dim3(H, Block), kThreads>>>(q, kc[l], vc[l], att, pos);
@@ -373,6 +364,35 @@ struct DFlash {
             project(L(l, "ffn_down.weight"), ff, h);
             leave(L(l, "ffn_"));
         }
+    }
+
+    // DFlash1 conditions on its own attention history, so the prompt must pass through the block once.  Feed it in
+    // blocks of Block positions, exactly the layout a proposal uses; x rows past rows are discarded rows.
+    void ingest(const std::vector<int32_t>& ids, int pos0) {
+        if (selector) return;
+        using namespace df;
+        for (size_t off = 0; off < ids.size(); off += Block) {
+            const int rows = (int) std::min<size_t>(Block, ids.size() - off);
+            for (int t = 0; t < Block; ++t)
+                embed(target, ids[off + std::min<size_t>(t, rows - 1)], x + (size_t) t * N);
+            layers((int) off + pos0, rows);
+        }
+        span.end = pos0 + (int) ids.size();
+    }
+
+    std::vector<int> propose(int anchor, int pos, int requested) {
+        using namespace df;
+        if (anchor < 0 || anchor >= Vocab || pos < 0 || pos != span.end)
+            fail("invalid anchor or rewind");
+        const int count = std::min<int>(Block - 1, requested);
+        if (count < 1) return {};
+        // Rejected target suffix and old mask rows are overwritten in the ring.
+        // Never shorten the mask block: attention inside the block is bidirectional.
+        span.record(pos + Block);  // mask writes extend beyond the verified positions
+        embed(target, anchor, x);
+        embed(target, 201818, x + N);
+        repeat_mask<<<(Block - 2) * N / 256, 256>>>(x);
+        layers(pos, Block);
         k_rms<<<Block, kThreads>>>(x, norm("output_norm.weight"), h, N, Eps);
         if (!selector) {
             // DFlash1: the draft proposes through the target's lm head, one greedy chain over the block rows.
@@ -383,6 +403,13 @@ struct DFlash {
             std::vector<float> rows((size_t) Block * Vocab);
             CK(cudaMemcpy(rows.data(), logits, rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
             std::vector<int> ids;
+            if (std::getenv("MUSE_DFLASH_TRACE")) {
+                for (int t = 0; t <= count; ++t) {
+                    const float* row = rows.data() + (size_t) t * Vocab;
+                    int best = 0; for (int id = 1; id < Vocab; ++id) if (row[id] > row[best]) best = id;
+                    std::fprintf(stderr, "  row %d top=%d score=%.3f\n", t, best, row[best]);
+                }
+            }
             for (int t = 1; t <= count; ++t) {
                 const float* row = rows.data() + (size_t) t * Vocab;
                 int best = 0;

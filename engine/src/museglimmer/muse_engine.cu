@@ -377,6 +377,11 @@ struct Verify {
                           const std::vector<int32_t>& history = {}, int eos = -1) {
         const int pos = s.pos;
         auto ids = g_dflash->propose(anchor, pos, std::min(limit, remaining - 1));
+        if (std::getenv("MUSE_DFLASH_TRACE")) {
+            std::fprintf(stderr, "draft anchor=%d pos=%d ids:", anchor, pos);
+            for (int v : ids) std::fprintf(stderr, " %d", v);
+            std::fprintf(stderr, "\n");
+        }
         proposed += (int)ids.size();
         ids.insert(ids.begin(), anchor);
         const int n = (int)ids.size(), vocab = (int)m.n_vocab, width = (int)m.n_embd;
@@ -623,6 +628,9 @@ int serve(const Model& m, const State& state0, int chunk) {
             std::printf("RESUME %zu\n", reuse);
             std::fflush(stdout);
         }
+#ifdef STRATA_MUSE_DFLASH
+        if (g_dflash && reuse == 0) g_dflash->ingest(r.ids, 0);   // DFlash1's own attention history
+#endif
         const auto t_prompt = prefix_cache ? cache_start : std::chrono::steady_clock::now();
         double prompt_ms = 0.0;
         const char* finish = "length";
