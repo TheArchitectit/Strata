@@ -1642,7 +1642,7 @@ __global__ void k_gemv_iq4_raw(const uint8_t* W, size_t row_bytes, int n_in, flo
 }
 
 int g_btime = -1;   // MUSE_BTIME=1: the engine reports its sections
-#if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
+#if defined(STRATA_MUSE_DFLASH)
 #include "muse_dflash.cuh"
 #endif
 
@@ -1820,7 +1820,7 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_ffw_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         dump3("l_out", (int) l, s.x);
-#if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
+#if defined(STRATA_MUSE_DFLASH)
         if (g_dflash) g_dflash->tap((int) l, s.x, s.pos, 1);
 #endif
         if (btl) cudaEventRecord(ev[4]);
@@ -2005,7 +2005,7 @@ void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_l
         k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_ffw_norm.weight")), s.yb, N, m.post_eps);
         k_add<<<(n * N + B - 1) / B, B>>>(s.xb, s.yb, n * N);
         if (l + 1 == m.n_layers) bt.mark(2);
-#if defined(__HIPCC__) && defined(STRATA_MUSE_DFLASH)
+#if defined(STRATA_MUSE_DFLASH)
         if (g_dflash) g_dflash->tap((int) l, s.xb, pos0, n);
 #endif
         CK(cudaGetLastError());

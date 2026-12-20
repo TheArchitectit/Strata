@@ -62,3 +62,9 @@ Prototype in the restored engine: `MUSE_KV_SNAPSHOT=<path>` writes the reusable 
 | restart + resume | 0.31 s | 184 ms (last token only) | — |
 
 Scale: a 100k-token conversation snapshot is ~857 MB and restores in roughly half a second, replacing ~13 minutes of prefill. Windowed layers store only their ring; full layers store the prefix actually used. Not wired to the serve protocol yet (env flags, prototype), and the DFlash draft rings are excluded.
+
+## DFlash-2 on CUDA: enabled, blocked by the drafter file
+
+In the restored tree `STRATA_MUSE_DFLASH` was defined only under `__HIPCC__`, so a CUDA build ignored `--dflash` entirely. With the define and the `muse_dflash.cuh` include opened to CUDA, the draft path compiles cleanly (no HIP-only constructs in it).
+
+It now activates, and the first blocker is the drafter GGUF: `/mnt/data2/AI/Models/dflash-kquant.gguf` (general.name `Hf_Museglimmer`, 1.55 GiB, 58 tensors) is an older Gufo format. It lacks `dflash.conv_kernel_size`, `dflash.conv_group_size`, `dflash.selector_rank`, `dflash.selector_top_k`, `dflash.attention.causal` and `tokenizer.ggml.mask_token_id`, and has no selector or conv tensors, so the loader stops at the first check (`unsupported dflash.attention.causal`; absent is not the same as 0 in the strict `expect`). A drafter written for this loader (or an old-format path in `muse_dflash.cuh`) is needed before CUDA DFlash-2 numbers can be measured.

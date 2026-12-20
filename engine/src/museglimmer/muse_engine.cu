@@ -8,9 +8,9 @@
 #include "muse_sampling.hpp"
 
 #ifdef __HIPCC__
-#define STRATA_MUSE_DFLASH
 #include <memory>
 #endif
+#define STRATA_MUSE_DFLASH
 #include "muse_impl.cuh"
 #include "muse_prefix.hpp"
 
