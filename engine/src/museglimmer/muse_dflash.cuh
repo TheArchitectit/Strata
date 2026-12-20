@@ -135,6 +135,8 @@ struct DFlash {
     float *context, *partial, *x, *h, *y, *dyn, *q, *k, *v, *att, *gate, *up, *ff, *logits, *condition;
     __half *kc[df::Layers], *vc[df::Layers];
     df::Candidate *parts, *top;
+    bool selector = true;   // DFlash2's selector lattice; a DFlash1 draft (no selector tensors) proposes from the lm-head logits
+    int mask_id = 201818;
     int capacity;
     strata::museglimmer::DraftSpan span;
     size_t bytes = 0;
@@ -153,8 +155,10 @@ struct DFlash {
     }
 
     [[noreturn]] static void fail(const std::string& msg) {
-        std::fprintf(stderr, "strata-muse: DFlash-2: %s\n", msg.c_str());
-        std::exit(1);
+        // The stdin reader thread may hold a stdio lock; exit() would flush and wait on it forever.
+        std::fprintf(stderr, "strata-muse: DFlash: %s\n", msg.c_str());
+        std::fflush(stderr);
+        _exit(1);
     }
 
     const uint8_t* load(const std::string& name, int type, std::vector<uint64_t> shape, bool host = false) {
@@ -170,7 +174,18 @@ struct DFlash {
                                row_bytes_of(type, shape[0])};
         return d;
     }
+    // the draft's own quant mix: DFlash1 exports use Q6_K where DFlash2 uses Q4_K, and both run on the same kernels
+    const uint8_t* load_any(const std::string& name, std::vector<uint64_t> shape) {
+        const auto* ti = file.find(name);
+        if (!ti || ti->shape != shape) fail("missing or incompatible tensor " + name);
+        const int type = (int) ti->type;
+        if (type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_F16 && type != T_BF16 && type != T_Q8_0)
+            fail(name + ": unsupported draft type " + ti->type_name());
+        return load(name, type, shape);
+    }
+
     const float* norm(const std::string& name) const {
+        if (!weights.count(name)) fail("missing weight " + name);
         return (const float*) weights.at(name).d;
     }
     void project(const std::string& name, const float* input, float* output, int n = df::Block) const {
@@ -199,14 +214,21 @@ struct DFlash {
         expect("dflash.attention.head_count_kv", HK);
         expect("dflash.attention.sliding_window", Window);
         expect("dflash.attention.layer_norm_rms_epsilon", Eps);
-        expect("dflash.attention.causal", 0);
+        if (const auto* causal = file.get("dflash.attention.causal"); causal && causal->is_num() && causal->num() != 0)
+            fail("unsupported dflash.attention.causal");   // DFlash is cache-aware non-causal; the key may simply be absent
         expect("dflash.rope.freq_base", 500000);
-        expect("dflash.conv_kernel_size", 2);
-        expect("dflash.conv_group_size", 16);
-        expect("dflash.selector_rank", Rank);
-        expect("dflash.selector_top_k", Top);
-        expect("tokenizer.ggml.mask_token_id", 201818);
+        selector = file.find("selector_hidden.weight") != nullptr;
+        if (selector) {
+            expect("dflash.conv_kernel_size", 2);
+            expect("dflash.conv_group_size", 16);
+            expect("dflash.selector_rank", Rank);
+            expect("dflash.selector_top_k", Top);
+        }
+        if (const auto* mask = file.get("tokenizer.ggml.mask_token_id"); mask && mask->is_num()) mask_id = (int) mask->num();
+
         const auto* taps = file.get("dflash.target_layers");
+        if (!file.find("fc.weight")) fail("missing fc.weight");
+        if (!selector) std::fprintf(stderr, "strata-muse: DFlash-1 draft (no selector); proposals use the target lm head\n");
         const auto* swa = file.get("dflash.attention.sliding_window_pattern");
         if (!taps || taps->items.size() != Layers || !swa || swa->items.size() != Layers)
             fail("incompatible target layer or SWA pattern");
@@ -224,29 +246,35 @@ struct DFlash {
             auto* p = alloc<uint8_t>(slice.size());
             CK(cudaMemcpy(p, slice.data(), slice.size(), cudaMemcpyHostToDevice));
             fuse[l] = Tensor{p, nullptr, T_Q4_K, {N, N}, stride};
-            load(L(l, "attn_q.weight"), T_Q4_K, {N, Q});
-            load(L(l, "attn_k.weight"), T_Q4_K, {N, KV});
-            load(L(l, "attn_v.weight"), T_Q4_K, {N, KV});
-            load(L(l, "attn_output.weight"), T_Q4_K, {Q, N});
-            load(L(l, "ffn_gate.weight"), T_Q4_K, {N, F});
-            load(L(l, "ffn_up.weight"), T_Q4_K, {N, F});
-            load(L(l, "ffn_down.weight"), T_Q4_K, {F, N});
+            load_any(L(l, "attn_q.weight"), {N, Q});
+            load_any(L(l, "attn_k.weight"), {N, KV});
+            load_any(L(l, "attn_v.weight"), {N, KV});
+            load_any(L(l, "attn_output.weight"), {Q, N});
+            load_any(L(l, "ffn_gate.weight"), {N, F});
+            load_any(L(l, "ffn_up.weight"), {N, F});
+            load_any(L(l, "ffn_down.weight"), {F, N});
             load(L(l, "attn_q_norm.weight"), T_F32, {D});
             load(L(l, "attn_k_norm.weight"), T_F32, {D});
             for (auto prefix : {"attn_", "ffn_"}) {
                 const std::string base = L(l, prefix);
                 load(base + "norm.weight", T_F32, {N});
-                load(base + "conv_base", T_F32, {N, 2, 2});
-                load(base + "conv_proj.weight", T_BF16, {N, 4 * Groups});
+                if (selector) {
+                    load(base + "conv_base", T_F32, {N, 2, 2});
+                    load(base + "conv_proj.weight", T_BF16, {N, 4 * Groups});
+                }
             }
             kc[l] = alloc<__half>(Ring * KV);
             vc[l] = alloc<__half>(Ring * KV);
         }
         load("output_norm.weight", T_F32, {N});
         load("enc.output_norm.weight", T_F32, {N});
-        load("selector_hidden.weight", T_BF16, {N, Rank});
-        predecessor = (const uint16_t*) load("selector_predecessor.weight", T_BF16, {Rank, Vocab}, true);
-        successor = (const uint16_t*) load("selector_successor.weight", T_BF16, {Rank, Vocab}, true);
+        if (selector) {
+            load("selector_hidden.weight", T_BF16, {N, Rank});
+            predecessor = (const uint16_t*) load("selector_predecessor.weight", T_BF16, {Rank, Vocab}, true);
+            successor = (const uint16_t*) load("selector_successor.weight", T_BF16, {Rank, Vocab}, true);
+        } else {
+            predecessor = successor = nullptr;
+        }
         context = alloc<float>(capacity * N);
         partial = alloc<float>(capacity * N);
         x = alloc<float>(Block * N);
@@ -319,11 +347,13 @@ struct DFlash {
         embed(target, 201818, x + N);
         repeat_mask<<<(Block - 2) * N / 256, 256>>>(x);
         auto enter = [&](const std::string& base) {
+            if (!selector) { k_rms<<<Block, kThreads>>>(x, norm(base + "norm.weight"), y, N, Eps); return; }
             k_rms<<<Block, kThreads>>>(x, norm(base + "norm.weight"), h, N, Eps);
             project(base + "conv_proj.weight", h, dyn);
             conv<<<Block * N / 256, 256>>>(h, norm(base + "conv_base"), dyn, y, 0);
         };
         auto leave = [&](const std::string& base) {
+            if (!selector) { k_add<<<Block * N / 256, 256>>>(x, h, Block * N); return; }
             conv<<<Block * N / 256, 256>>>(h, norm(base + "conv_base"), dyn, y, 1);
             k_add<<<Block * N / 256, 256>>>(x, y, Block * N);
         };
@@ -344,6 +374,24 @@ struct DFlash {
             leave(L(l, "ffn_"));
         }
         k_rms<<<Block, kThreads>>>(x, norm("output_norm.weight"), h, N, Eps);
+        if (!selector) {
+            // DFlash1: the draft proposes through the target's lm head, one greedy chain over the block rows.
+            gemm_rows(target.W("output.weight"), h, logits, Block);
+            if (target.logit_scale != 1.f) k_scale<<<Block * Vocab / 256, 256>>>(logits, Block * Vocab, target.logit_scale);
+            if (target.softcap > 0.f) k_softcap<<<Block * Vocab / 256, 256>>>(logits, Block * Vocab, target.softcap);
+            CK(cudaGetLastError());
+            std::vector<float> rows((size_t) Block * Vocab);
+            CK(cudaMemcpy(rows.data(), logits, rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            std::vector<int> ids;
+            for (int t = 1; t <= count; ++t) {
+                const float* row = rows.data() + (size_t) t * Vocab;
+                int best = 0;
+                for (int id = 1; id < Vocab; ++id)
+                    if (row[id] > row[best]) best = id;
+                ids.push_back(best);
+            }
+            return ids;
+        }
         project("selector_hidden.weight", h, condition);
         gemm_rows(target.W("output.weight"), h + N, logits, count);
         top16<true><<<dim3(Chunks, count), 256>>>(logits, nullptr, parts);

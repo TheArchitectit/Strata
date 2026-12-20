@@ -716,7 +716,7 @@ int serve(const Model& m, const State& state0, int chunk) {
         const double total_ms = ms_since(t_prompt);
         int accepted = 0, proposed = 0;
 #ifdef STRATA_MUSE_DFLASH
-        if (sampled_dflash) {
+        if (g_dflash) {
             accepted = verify.accepted;
             proposed = verify.proposed;
             std::fprintf(stderr, "strata-muse: dflash proposed=%d accepted=%d reuse=%zu\n",

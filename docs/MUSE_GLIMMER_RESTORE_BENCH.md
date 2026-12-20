@@ -68,3 +68,9 @@ Scale: a 100k-token conversation snapshot is ~857 MB and restores in roughly hal
 In the restored tree `STRATA_MUSE_DFLASH` was defined only under `__HIPCC__`, so a CUDA build ignored `--dflash` entirely. With the define and the `muse_dflash.cuh` include opened to CUDA, the draft path compiles cleanly (no HIP-only constructs in it).
 
 It now activates, and the first blocker is the drafter GGUF: `/mnt/data2/AI/Models/dflash-kquant.gguf` (general.name `Hf_Museglimmer`, 1.55 GiB, 58 tensors) is an older Gufo format. It lacks `dflash.conv_kernel_size`, `dflash.conv_group_size`, `dflash.selector_rank`, `dflash.selector_top_k`, `dflash.attention.causal` and `tokenizer.ggml.mask_token_id`, and has no selector or conv tensors, so the loader stops at the first check (`unsupported dflash.attention.causal`; absent is not the same as 0 in the strict `expect`). A drafter written for this loader (or an old-format path in `muse_dflash.cuh`) is needed before CUDA DFlash-2 numbers can be measured.
+
+## DFlash1 packs: load and propose, acceptance unverified
+
+The loader now accepts the older pack (`selector_hidden.weight` absent): conv/selector metadata and tensors become optional, `dflash.attention.causal` may be absent, block projections take Q4_K/Q5_K/Q6_K/F16/BF16/Q8_0, and the proposal path runs the block and then argmaxes the target lm head per row instead of the selector lattice. `fail()` now `_exit`s, because a failure inside a request deadlocked in stdio teardown with the stdin reader thread.
+
+State: the pack loads (1.6 GiB), generation completes, and proposals are produced — but the target accepted **0 of 22** drafts at 16k, so the v1 forward (mask/position or attention detail) is not yet equivalent to the reference driver. The driver for v1 is not in `llama-muse15`, so the next step is the Gufo reference or a v1-compatible drafter for comparison before any number is quoted.
