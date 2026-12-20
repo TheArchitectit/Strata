@@ -41,3 +41,11 @@ Live 49k serving run on the PR3 binary: prefill 120.6 t/s, decode 12.0 t/s. The 
 ## Conclusion
 
 The restored engine is not a downgrade: it carries the same optimizations and produces identical tokens, at the same speed within run-to-run noise. #56 therefore restores the reviewed implementation and its two quality gates without costing anything measurable.
+
+## Real-tool and live serve tests (restored binary)
+
+- `engine/tests/muse_tools.py`: `ok: llama.cpp tool name, argument and channel`; `ok: safe rewind reused, stale rewind rebuilt`.
+- Live HTTP on the restored engine behind the PR2 serve tree (`/v1` on :8092, isolated launch): `/props` caps all as expected (tools, tool calls, system role, preserve reasoning; parallel false); forced Anthropic `tool_choice` → `tool_use get_weather(city="Paris")`; forced OpenAI function choice → `tool_calls get_weather(city="Paris")`; thinking-disabled short prompt → `end_turn '4'`; `logprobs` → 400.
+- The systemd :8092 service is back on the PR3 binary afterwards.
+
+Note: the launcher tree in `strata-muse15` predates the PR2 Muse caps code; live capability checks must run from the PR2 tree.
