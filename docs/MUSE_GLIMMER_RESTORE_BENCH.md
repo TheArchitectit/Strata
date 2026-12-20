@@ -78,3 +78,7 @@ State: the pack loads (1.6 GiB), generation completes, and proposals are produce
 ### DFlash1: ingest attempt and findings
 
 The draft also attends its own history, so a v1 request now ingests the prompt through the five draft blocks before generation (`DFlash::ingest`), and target taps are skipped for v1. Result: proposals are produced consistently (no hangs, no crashes) but remain wrong — 0 of 22 accepted, row 0 at the anchor already disagrees with the target. The pack's `fc.weight` (5 x 6656 -> 6656 over `target_layers`) points to an EAGLE-style tap-conditioned input, which the current embedding-only block does not build. Neither `llama-muse15` nor Gufo at `ba4ba672` implements this variant's driver, so there is no local oracle for its proposals yet.
+
+### Oracle result: llama.cpp also accepts 0 drafts from this pack
+
+Running the same draft with llama.cpp (server, `-md dflash-kquant.gguf`, CUDA) reports `max possible draft: 0` and `draft acceptance = 0.00000 (0 accepted / 39 generated)`. The 0/22 measured in this engine therefore is not a port defect: the old pack does not produce usable drafts under the reference implementation either. CUDA DFlash numbers need a drafter this loader and llama.cpp both accept.
