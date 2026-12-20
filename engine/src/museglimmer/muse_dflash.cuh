@@ -58,13 +58,13 @@ __global__ void attend(const float* query, const __half* kc, const __half* vc, f
 }
 
 // One wave per output channel, reusing each BF16 coefficient across the full block.
-__global__ void project_bf16(const uint16_t* w, const float* x, float* y, int rows) {
+__global__ void project_bf16(const uint16_t* w, const float* x, float* y, int in, int rows) {
     const int o = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x & 31;
     float sums[Block] = {};
-    for (int i = lane; i < N; i += 32) {
-        const float a = __uint_as_float((uint32_t) w[o * N + i] << 16);
+    for (int i = lane; i < in; i += 32) {
+        const float a = __uint_as_float((uint32_t) w[o * in + i] << 16);
 #pragma unroll
-        for (int t = 0; t < Block; ++t) sums[t] += a * x[t * N + i];
+        for (int t = 0; t < Block; ++t) sums[t] += a * x[t * in + i];
     }
 #pragma unroll
     for (int t = 0; t < Block; ++t) {
@@ -214,9 +214,9 @@ struct DFlash {
     }
     void project(const std::string& name, const float* input, float* output, int n = df::Block) const {
         const Tensor& w = weights.at(name);
-        if (w.type == T_BF16) {
-            const int out = (int) w.shape[1];
-            df::project_bf16<<<out / 4, 128>>>((const uint16_t*) w.d, input, output, out);
+        if (w.type == T_BF16 && n == df::Block) {
+            const int in = (int) w.shape[0], out = (int) w.shape[1];
+            df::project_bf16<<<out / 4, 128>>>((const uint16_t*) w.d, input, output, in, out);
         } else gemm_rows(w, input, output, n);
     }
 
@@ -437,7 +437,7 @@ struct DFlash {
         // Never shorten the mask block: attention inside the block is bidirectional.
         span.record(pos + Block);  // mask writes extend beyond the verified positions
         embed(target, anchor, x);
-        embed(target, 201818, x + N);
+        embed(target, mask_id, x + N);
         repeat_mask<<<(Block - 2) * N / 256, 256>>>(x);
         layers(pos, Block);
         k_rms<<<Block, kThreads>>>(x, norm("output_norm.weight"), h, N, Eps);
@@ -468,6 +468,8 @@ struct DFlash {
         }
         project("selector_hidden.weight", h, condition);
         gemm_rows(target.W("output.weight"), h + N, logits, count);
+        if (target.logit_scale != 1.f) k_scale<<<(count * Vocab + 255) / 256, 256>>>(logits, count * Vocab, target.logit_scale);
+        if (target.softcap > 0.f) k_softcap<<<(count * Vocab + 255) / 256, 256>>>(logits, count * Vocab, target.softcap);
         top16<true><<<dim3(Chunks, count), 256>>>(logits, nullptr, parts);
         top16<false><<<dim3(1, count), 256>>>(nullptr, parts, top);
         CK(cudaGetLastError());
