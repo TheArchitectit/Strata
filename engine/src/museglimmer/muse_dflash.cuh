@@ -31,7 +31,9 @@ __global__ void attend(const float* query, const __half* kc, const __half* vc, f
     __shared__ float scores[Ring], scratch[kThreads];
     const int row = blockIdx.y, h = blockIdx.x, head = h / (H / HK);
     const int tid = threadIdx.x, lane = tid & 31;
-    const int begin = pos >= Window ? pos + 1 - Window : 0, len = pos + Block - begin;
+    // llama.cpp's SWA mask keeps keys with (pos + row) - k < Window: each block row starts its own window
+    const int first = pos + row + 1 - Window;
+    const int begin = first > 0 ? first : 0, len = pos + Block - begin;
     const int qoff = (row * H + h) * D;
     float values[4];
     for (int j = 0; j < 4; ++j) values[j] = query[qoff + lane + 32 * j];
