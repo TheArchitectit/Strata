@@ -1280,60 +1280,11 @@ if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeL
   add_subdirectory(src/ling32 ling32)
 endif()
 
-# ---- Muse Glimmer 30B / 1.5-30B (GGUF muse-glimmer), src/museglimmer, CUDA or HIP ----
-# OFF by default.  strata-muse-ref is the exactness path (one token at a time, plain kernels, checked against llama.cpp);
-# strata-muse is the serve engine (GEN / PP / T / DONE on the server's line protocol), and `strata` switches to it for a
-# muse-glimmer model.  The HIP build (#55, gfx1030 and friends) takes the same targets with STRATA_ENABLE_HIP=ON and
-# CMAKE_HIP_ARCHITECTURES; see docs/MUSE_GLIMMER.md for the 16 GiB RDNA2 flags.
-option(STRATA_BUILD_MUSE_GLIMMER "Build strata-muse-ref and strata-muse: Muse Glimmer 30B (CUDA or HIP)" OFF)
+# ---- Muse Glimmer 30B / 1.5-30B: unified under strata-glimmer (STRATA_BUILD_GLIMMER) ----
+# PR #55 HIP RDNA2 helper modules are preserved under src/glimmer/hip/.
+option(STRATA_BUILD_MUSE_GLIMMER "Deprecated alias for STRATA_BUILD_GLIMMER (strata-glimmer)" OFF)
 if(STRATA_BUILD_MUSE_GLIMMER)
-  if(STRATA_ENABLE_CUDA)
-    set(_muse_runtime CUDA::cudart)
-  elseif(STRATA_ENABLE_HIP)
-    set_source_files_properties(src/museglimmer/muse_engine.cu src/museglimmer/muse_ref.cu PROPERTIES LANGUAGE HIP)
-    set(_muse_runtime strata_hip_runtime)
-  else()
-    message(FATAL_ERROR "STRATA_BUILD_MUSE_GLIMMER requires CUDA or HIP")
-  endif()
-  add_executable(strata-muse-ref src/museglimmer/muse_ref.cu src/museglimmer/muse_main.cpp)
-  strata_utf8_manifest(strata-muse-ref)
-  target_include_directories(strata-muse-ref PRIVATE include)
-  target_compile_options(strata-muse-ref PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  # strata_kernels: the shared dense_i8_tc prefill path muse_impl.cuh calls (was an undefined-reference
-  # link failure on the standalone ref since that path landed; the #55 recipe builds this target)
-  target_link_libraries(strata-muse-ref PRIVATE strata_artifact strata_kernels ${_muse_runtime})
-  add_library(strata_museglimmer STATIC src/museglimmer/muse_engine.cu)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/glimmer_vision.cpp" AND STRATA_ENABLE_CUDA)
-    set_source_files_properties(src/glimmer/glimmer_vision.cpp PROPERTIES LANGUAGE CUDA)
-    target_compile_definitions(strata_museglimmer PRIVATE STRATA_VISION_CUDA=1)
-  endif()
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/glimmer_vision.cpp")
-    # The CPU/RAM mmproj encoder from the glimmer subtree also serves --image here; it is
-    # host-only and depends on nothing but stb and its own dequantizers.
-    target_sources(strata_museglimmer PRIVATE src/glimmer/glimmer_vision.cpp)
-    if(STRATA_ENABLE_CUDA)
-      target_link_libraries(strata_museglimmer PUBLIC CUDA::cublas CUDA::cublasLt)
-    endif()
-  endif()
-  target_include_directories(strata_museglimmer PUBLIC include)
-  target_compile_options(strata_museglimmer PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_link_libraries(strata_museglimmer PRIVATE strata_artifact strata_kernels ${_muse_runtime})
-  option(STRATA_MUSE_CPU_FFN "Enable the AVX2/OpenMP Muse cold-FFN decode experiment, MUSE_CPU_FFN=1 (Linux x86-64; #55)" OFF)
-  if(STRATA_MUSE_CPU_FFN)
-    find_package(OpenMP REQUIRED COMPONENTS CXX)
-    add_library(strata_muse_cpu STATIC src/glimmer/hip/muse_cpu.cpp)
-    target_compile_options(strata_muse_cpu PRIVATE -mavx2 -mfma -mf16c)
-    target_link_libraries(strata_muse_cpu PRIVATE OpenMP::OpenMP_CXX)
-    target_link_libraries(strata_museglimmer PRIVATE strata_muse_cpu)
-    target_compile_definitions(strata_museglimmer PRIVATE STRATA_MUSE_CPU_FFN=1)
-  endif()
-  add_executable(strata-muse src/museglimmer/muse_serve_main.cpp)
-  strata_utf8_manifest(strata-muse)
-  target_link_libraries(strata-muse PRIVATE strata_museglimmer ${_muse_runtime})
-  if(TARGET strata)
-    target_link_libraries(strata PRIVATE strata_museglimmer)
-    target_compile_definitions(strata PRIVATE STRATA_HAVE_MUSE_GLIMMER=1 STRATA_MUSE_GLIMMER_RUNS=1)
-  endif()
+  message(WARNING "STRATA_BUILD_MUSE_GLIMMER is deprecated and merged into strata-glimmer; enable -DSTRATA_BUILD_GLIMMER=ON instead.")
 endif()
 
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
@@ -1455,20 +1406,6 @@ if(STRATA_BUILD_TESTS)
     target_compile_options(runtime_policy_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME runtime_policy_test COMMAND runtime_policy_test)
-
-  # Muse checkpoint and sampler helpers are host-only, including the CUDA sampler.
-  add_executable(muse_prefix_test tests/muse_prefix.cpp)
-  target_compile_features(muse_prefix_test PRIVATE cxx_std_17)
-  target_include_directories(muse_prefix_test PRIVATE include)
-  add_test(NAME muse_prefix_test COMMAND muse_prefix_test)
-  foreach(_muse_backend IN ITEMS cuda hip)
-    set(_muse_sampler_test muse_sampling_${_muse_backend}_test)
-    add_executable(${_muse_sampler_test} tests/muse_sampling.cpp)
-    target_compile_features(${_muse_sampler_test} PRIVATE cxx_std_17)
-    target_include_directories(${_muse_sampler_test} PRIVATE include)
-    add_test(NAME ${_muse_sampler_test} COMMAND ${_muse_sampler_test})
-  endforeach()
-  target_compile_definitions(muse_sampling_cuda_test PRIVATE STRATA_TEST_MUSE_CUDA_SAMPLER)
 endif()
 
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
@@ -1481,7 +1418,6 @@ if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/
   add_subdirectory(src/nemochonk nemochonk)
 endif()
 
-# ---- strata-glimmer: native GGUF + DFlash-2 engine (engine/src/glimmer), CUDA or HIP ----
 option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA or HIP engine" ${STRATA_BUILD_MUSE_GLIMMER})
 if(STRATA_BUILD_GLIMMER AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
   if(NOT TARGET strata_quant)
@@ -1489,56 +1425,4 @@ if(STRATA_BUILD_GLIMMER AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT ST
     strata_quant_layer()
   endif()
   add_subdirectory(src/glimmer glimmer)
-  if(TARGET strata AND TARGET strata_glimmer)
-    target_link_libraries(strata PRIVATE strata_glimmer)
-    target_link_options(strata PRIVATE -Wl,--no-as-needed -lstdc++)
-    target_compile_definitions(strata PRIVATE STRATA_HAVE_GLIMMER=1)
-  endif()
-endif()
-
-# ---- kernel unit tests: muse_unit_tests + glimmer_unit_tests (CUDA, synthetic data, no model file) ----
-# engine/src/museglimmer/tests/muse_unit_tests.cu (the PR #10460 suite entry #70 assertions reachable without
-# the full engine: deq32 block readers vs strata::quant::dequant_row, the q8/q4 KV cell layout, the split-KV
-# stage-2 merge) and engine/src/glimmer/tests/glimmer_unit_tests.cu (which compiles ../glimmer_engine.cu into
-# the test TU).  Both are GPU-only; a run with no device exits 77 and is a ctest skip, never a pass.
-# strata_quant is the dequant reference.
-if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_HIP_GFX906)
-  set(_strata_unit_tests_default ON)
-else()
-  set(_strata_unit_tests_default OFF)
-endif()
-option(STRATA_BUILD_UNIT_TESTS "Build the kernel unit tests (muse_unit_tests, glimmer_unit_tests)" ${_strata_unit_tests_default})
-if(STRATA_BUILD_UNIT_TESTS)
-  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
-    message(FATAL_ERROR "STRATA_BUILD_UNIT_TESTS needs native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
-  endif()
-  if(NOT TARGET strata_quant)
-    message(FATAL_ERROR "STRATA_BUILD_UNIT_TESTS needs strata_quant (STRATA_BUILD_TESTS=ON or STRATA_NATIVE_EXPERTS=ON)")
-  endif()
-
-  # Self-contained muse kernels (muse_impl.cuh + synthetic rows).  The link needs the TUs its host code
-  # references - dense_i8_tc in strata_kernels and the GGUF reader under strata_artifact - plus strata_quant
-  # for dequant_row.
-  add_executable(muse_unit_tests src/museglimmer/tests/muse_unit_tests.cu)
-  target_include_directories(muse_unit_tests PRIVATE include)
-  target_compile_options(muse_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_link_libraries(muse_unit_tests PRIVATE strata_quant strata_artifact strata_kernels CUDA::cudart)
-  add_test(NAME muse_unit_tests COMMAND muse_unit_tests)
-  set_tests_properties(muse_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
-
-  # The glimmer suite #includes ../glimmer_engine.cu, so the engine's other objects sit beside it in the
-  # same binary (the vision encoder and the nemochonk q-kernel row path) - never strata_glimmer itself,
-  # which would duplicate the engine TU.
-  add_executable(glimmer_unit_tests
-    src/glimmer/tests/glimmer_unit_tests.cu
-    src/glimmer/glimmer_vision.cpp
-    src/glimmer/nc_kquant_kernels.cu)
-  set_source_files_properties(src/glimmer/glimmer_vision.cpp PROPERTIES LANGUAGE CUDA)
-  target_compile_definitions(glimmer_unit_tests PRIVATE STRATA_VISION_CUDA=1)
-  target_include_directories(glimmer_unit_tests PRIVATE include)
-  target_compile_options(glimmer_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_link_libraries(glimmer_unit_tests PRIVATE strata_quant strata_artifact strata_kernels
-    CUDA::cudart CUDA::cuda_driver CUDA::cublas CUDA::cublasLt Threads::Threads)
-  add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
-  set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
 endif()

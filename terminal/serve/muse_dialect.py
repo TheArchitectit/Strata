@@ -7,18 +7,13 @@ The generation prompt ends at `<|start|>assistant`, so the reply starts in a cha
 
 `to=self` is the reasoning channel, `to=user` / `to=commentary` are the answer, any other recipient is a tool call whose name is the recipient.  A turn's end is `<|eot|>` (the tokenizer's eot
 token, a stop for serve); `<|eom|>` is one channel's end and the next channel follows.  A tool call is Meta's own ATEM spelling, `<atem:invoke name="F"><atem:parameter name="K">V</atem:parameter></atem:invoke>`
-(parameters: scalars as written, booleans true/false, lists and objects as JSON; a declared string keeps its text even when it reads true or {json}).
+(parameters: scalars as written, booleans true/false, lists and objects as JSON).
 
-`MuseDialect.feed_events()` turns the stream into typed events, ('reasoning'|'content'|'literal', text) and a ('boundary', '') at each channel end; `feed_channels()` is the older
-two-kind view of the same stream.  A whole tool call is a content chunk in the XML form OutputParser reads,
-`<tool_call>\n<function=NAME>\n<arguments>{json}</arguments>\n</function>\n</tool_call>`, and the chunks of one call are held until the wrapper's or the invoke's own close tag
-(a half-written call is never run).  The model also writes calls inside the answer channel, as that same XML
-spelling (or `<parameter=K>V</parameter>` children), with or without a channel header at all; the content pass translates those too,
-so a client declaring tools sees them wherever the pack spells them.
-A literal ` to=...<|message|>` that is not at a channel boundary is text: the dialect only reads a header at the
-start of the reply or after a `<|eom|>`.  A call written bare in the reasoning channel is surfaced as a call
-(this family sometimes puts its only call there; hiding it would drop the request) unless it sits in a fenced or
-quoted example, and the same call repeated in a tool or answer channel is one tool use, never two.
+`MuseDialect.feed_channels()` turns the stream into typed chunks, ("reasoning", text) and ("content", text); a whole tool call is a content chunk in the XML form OutputParser reads,
+`<tool_call>\\n<function=NAME>\\n<arguments>{json}</arguments>\\n</function>\\n</tool_call>`, and the chunks of one call are held until `</atem:function_calls>` (a half-written call is never run).
+The model also writes calls inside the answer channel, as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>` (or `<parameter=K>V</parameter>`
+children), with or without a channel header at all; the content pass translates those too, so a client declaring tools sees them wherever the pack spells them.
+A literal ` to=...<|message|>` that is not at a channel boundary is text: the dialect only reads a header after the start of the reply or after a `<|eom|>`.
 """
 from __future__ import annotations
 
@@ -35,18 +30,8 @@ MAX_HEADER = 256             # a "recipient" longer than this is not one: the he
 _INVOKE = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>(.*?)</atem:invoke>', re.S)
 _PARAM = re.compile(r'<atem:parameter\s+name="?([^"\s>]+)"?\s*>(.*?)</atem:parameter>', re.S)
 _OPEN = re.compile(r'<function(?:=([^>\s]+)|\s+name="?([^"\s>]+)"?)\s*>', re.S)
-_OPENS = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>|<function=([^>\s]+)\s*>|<function\s+name="?([^"\s>]+)"?\s*>', re.S)
-# A parameter's opening tag (ATEM's, or the `<parameter=K` spelling), or a JSON `<arguments>` block.
-_P_OPEN = re.compile(r'<atem:parameter\s+name="?([^"\s>]+)"?[^>]*>'
-                     r'|<parameter\s*=\s*([^>\s]+)\s*>'
-                     r'|<parameter\s+name="?([^"\s>]+)"?[^>]*>'
-                     r'|<arguments>')
-# What ends a value's region: the next parameter, a call's close tag.  A bare opener is not one: it may be the value's text.
-_P_LIMIT = re.compile(r'<atem:parameter\b|<parameter\b|<arguments>|</atem:invoke>|</function>|</atem:function_calls>|</tool_call>')
-_BARE_OPEN_PREFIXES = ("<atem:invoke", "<function=", "<function ")
-_CLOSES_ATEM = ("</atem:invoke>",)
-_CLOSES_FUNC = ("</function>", "</atem:invoke>")
-_HEADER_RE = re.compile(r"^(?:(?:<\|start\|>)?assistant)?\s*to=([^\s<]+)\s*$")
+_ARGS = re.compile(r"<arguments>(.*?)</arguments>", re.S)
+_XPARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
 
 
 def flat_tool_template(source: str) -> str | None:
@@ -113,7 +98,7 @@ def force_text(force):
     name = m.group(1)
     if not name:
         return LEAD
-    return f'{LEAD}{name}{MSG}<atem:function_calls>\n<atem:invoke name="{name}">\n'
+    return f'{LEAD}{name}{MSG}{CALLS_OPEN}\n<atem:invoke name="{name}">\n'
 
 
 def _typed(value: str):
@@ -135,144 +120,190 @@ def _typed(value: str):
 
 def call_text(name: str, args: str) -> str:
     """One whole call in the form OutputParser reads."""
-    # Escape a bare open-angle as JSON < so a literal close tag inside arguments cannot truncate the wrapper XML.
+    # Escape `<` as JSON \u003c so literal `</tool_call>` inside arguments cannot truncate the wrapper XML.
     safe_args = args.replace("<", "\\u003c")
     return f"<tool_call>\n<function={name.strip()}>\n<arguments>{safe_args}</arguments>\n</function>\n</tool_call>"
 
 
-def tool_types(tools) -> dict:
-    """The declared JSON type of each property, per tool: a string stays a string even when it reads true or {json}.
-    A declared name is also found under its unambiguous aliases (the frontend's rules): the bare member of a dotted
-    name (`test.echo` is invoked as `echo`), the `__` / `_` / `=` spellings, and the `tools.` / `functions.` prefixes."""
-    out: dict[str, dict[str, str]] = {}
-    for t in tools or []:
-        fn = t.get("function") if isinstance(t, dict) and "function" in t else t
-        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
-            continue
-        props = ((fn.get("parameters") or {}).get("properties") or {})
-        out[fn["name"].strip()] = {k: str(v.get("type")) for k, v in props.items() if isinstance(v, dict) and v.get("type")}
-    exact = dict(out)
-    claimed: dict[str, set] = {}
-    for name in exact:
-        if "." in name:
-            ns, member = name.rsplit(".", 1)
-            for alias in (f"{ns}__{member}", f"{ns}={member}", f"{ns}_{member}", member):
-                claimed.setdefault(alias, set()).add(name)
-        if "__" in name:
-            claimed.setdefault(name.replace("__", "_"), set()).add(name)
-            last = name.rsplit("__", 1)[1]
-            if last:
-                claimed.setdefault(last, set()).add(name)
-        for prefix in ("tools.", "functions.", "default_api."):
-            claimed.setdefault(prefix + name, set()).add(name)
-    for alias, names in claimed.items():
-        if len(names) == 1 and alias not in out:
-            out[alias] = exact[next(iter(names))]
-    return out
+_OPENS = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>|<function=([^>\s]+)\s*>|'
+                    r'<function\s+name="?([^"\s>]+)"?\s*>', re.S)
+_PARAM_OPEN = re.compile(r'<atem:parameter\s+name="?([^"\s>]+)"?\s*>|<parameter=([^>\s]+)\s*>|<arguments>', re.S)
+_ATEM_AFTER_PARAM = ("<atem:parameter", "</atem:invoke>", "</function>", "</atem:function_calls>", "</tool_call>", "<parameter=", "<arguments>")
+_XML_AFTER_PARAM = ("<parameter=", "</function>", "</tool_call>", "<function", "<arguments>", "<atem:parameter", "</atem:invoke>")
+_ARGS_AFTER_PARAM = ("</function>", "</tool_call>", "<function", "<arguments>", "<atem:parameter", "</atem:invoke>")
+_BARE_OPEN_PREFIXES = ("<atem:invoke", "<function=", "<function ")
+_HEADER_RE = re.compile(r"^(?:<\|start\|>assistant)?\s*to=([^\s<]+)\s*$")
+_CLOSES_ATEM = ("</atem:invoke>",)
+_CLOSES_FUNC = ("</function>", "</atem:invoke>")
+# Consume a whole field before looking for the next call. A tag in the
+# value is data, even if the value illustrates the tool-call syntax.
+_NEXT = re.compile(_OPENS.pattern + r'|</atem:invoke>|</function>|<atem:parameter\b|<parameter=|<arguments>')
 
 
-def _key(k: str) -> str:
-    return k.strip().lower().replace("-", "_")
-
-
-def _declares(types: dict | None, key: str):
-    """The declared type for `key`, matching case and hyphen/underscore aliases when the exact name is not declared."""
-    if not types:
+def _is_valid_param_close(buf: str, after: int, next_prefixes: tuple[str, ...], *, eof_ok: bool) -> bool | None:
+    """True when `buf[after:]` (past whitespace) starts with a tag allowed after a parameter close,
+    None when streaming input is too short to decide, False when the close tag was literal value text."""
+    j = after
+    n = len(buf)
+    while j < n and buf[j] in " \t\r\n":
+        j += 1
+    if j == n:
+        return True if eof_ok else None
+    rest = buf[j:]
+    if any(rest.startswith(p) for p in next_prefixes):
+        return True
+    if not eof_ok and any(p.startswith(rest) for p in next_prefixes):
         return None
-    if key in types:
-        return types[key]
-    want = _key(key)
-    for k, v in types.items():
-        if _key(k) == want:
-            return v
-    return None
+    return False
 
 
-def _coerced(value: str, want: str | None):
-    """A parameter's value where the tool declares its type; text otherwise (`_typed`)."""
-    text = value.strip()
-    if want == "string":
-        return value
-    if want in ("boolean", "bool"):
-        return text == "true" if text in ("true", "false") else value
-    if want in ("object", "array"):
-        try:
-            return json.loads(text)
-        except ValueError:
-            return value
-    if want in ("number", "integer"):
-        try:
-            return int(text) if want == "integer" else float(text)
-        except ValueError:
-            return value
-    return _typed(value)
+def _find_param_end(buf: str, start: int, close_tag: str, next_prefixes: tuple[str, ...], *, eof_ok: bool) -> int | None:
+    """Return index of the real `close_tag`, skipping literal occurrences inside the parameter value.
+    Returns -1 if not found yet, or None if streaming needs more lookahead after a candidate close tag."""
+    pos = start
+    while True:
+        j = buf.find(close_tag, pos)
+        if j < 0:
+            return -1
+        ok = _is_valid_param_close(buf, j + len(close_tag), next_prefixes, eof_ok=eof_ok)
+        if ok is True:
+            return j
+        if ok is None:
+            return None
+        pos = j + len(close_tag)
 
 
-def _scan(text: str):
-    """(start, end, name, value, closed) for every parameter or `<arguments>` block of `text`.
+def _find_args_end(buf: str, start: int, *, eof_ok: bool) -> int | None:
+    """Return index of `</arguments>` outside JSON double-quoted strings (-1: missing, None: need lookahead)."""
+    in_str = False
+    esc = False
+    i = start
+    n = len(buf)
+    close = "</arguments>"
+    clen = len(close)
+    while i < n:
+        ch = buf[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "<" and buf.startswith(close, i):
+            ok = _is_valid_param_close(buf, i + clen, _ARGS_AFTER_PARAM, eof_ok=eof_ok)
+            if ok is True:
+                return i
+            if ok is None:
+                return None
+            i += clen
+            continue
+        i += 1
+    return -1
 
-    A value is text up to the last closing tag before the next parameter or the call's own close, so a literal
-    close tag the model writes inside a value stays part of the value.  A block still arriving is part of the
-    stream to the end of `text` (`closed` False): a close tag after its opener is its text, too."""
+
+def _find_block_end_any(buf: str, open_len: int, close_tags: tuple[str, ...]) -> tuple[int, str | None]:
+    """Find the earliest tag in `close_tags` starting after `open_len`, skipping occurrences inside
+    parameter/arguments values. Returns (index, tag), or (-1, None) if incomplete / needs more input."""
+    pos = open_len
+    n = len(buf)
+    while pos < n:
+        ic, ctag = _earliest(buf[pos:], close_tags)
+        if ic >= 0:
+            ic += pos
+        pm = _PARAM_OPEN.search(buf, pos)
+        if pm is not None and (ic < 0 or pm.start() < ic):
+            if pm.group(1) is not None:
+                end = _find_param_end(buf, pm.end(), "</atem:parameter>", _ATEM_AFTER_PARAM, eof_ok=False)
+                if end is None or end < 0:
+                    return -1, None
+                pos = end + len("</atem:parameter>")
+            elif pm.group(2) is not None:
+                end = _find_param_end(buf, pm.end(), "</parameter>", _XML_AFTER_PARAM, eof_ok=False)
+                if end is None or end < 0:
+                    return -1, None
+                pos = end + len("</parameter>")
+            else:
+                end = _find_args_end(buf, pm.end(), eof_ok=False)
+                if end is None or end < 0:
+                    return -1, None
+                pos = end + len("</arguments>")
+            continue
+        return ic, ctag
+    return -1, None
+
+
+def _find_block_end(buf: str, open_len: int, close_tag: str) -> int:
+    """Find `close_tag` starting after `open_len`, skipping occurrences inside parameter/arguments values.
+    Returns index of `close_tag`, or -1 if incomplete / needs more streaming input."""
+    idx, _ = _find_block_end_any(buf, open_len, (close_tag,))
+    return idx
+
+
+def calls_in(block: str, is_string=None) -> list[str]:
+    """Translate complete top-level invocations, keeping declared string parameters verbatim.
+    An invocation without its matching closing tag is rejected and never emitted."""
+    out: list[str] = []
+    name = None
+    closes: tuple[str, ...] = ()
+    args = {}
     pos = 0
     while True:
-        m = _P_OPEN.search(text, pos)
+        m = _NEXT.search(block, pos)
         if m is None:
-            return
-        name = next((g for g in m.groups() if g), None)
-        close = ("</arguments>" if name is None else
-                 "</atem:parameter>" if m.group(1) is not None else "</parameter>")
-        # The value ends at its close before the next parameter opener; an opener with no close before it sits
-        # inside this value, so the window extends past it and the search repeats.
-        limit_pos = len(text)
-        search = m.end()
-        while True:
-            lim = _P_LIMIT.search(text, search)
-            if lim is None:
-                break
-            if text.rfind(close, m.end(), lim.start()) >= 0:
-                limit_pos = lim.start()
-                break
-            search = lim.end()
-        j = text.rfind(close, m.end(), limit_pos)
-        if j < 0:
-            j = text.find(close, m.end())
-            if j < 0:
-                yield m.start(), len(text), name, text[m.end():], False
-                return
-        yield m.start(), j + len(close), name, text[m.end():j], True
-        pos = j + len(close)          # an opener inside a value was consumed with it
-
-
-def _params(inner: str, types: dict | None = None) -> dict:
-    scanned = [s for s in _scan(inner) if s[4]]
-    for _, _, name, value, _ in scanned:
-        if name is None:                                     # a JSON arguments block
+            return out  # any open invocation without a matching close tag is incomplete
+        if m.lastindex is not None:  # a function opener starts a new invocation (incomplete previous call is dropped)
+            name = m.group(m.lastindex)
+            closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
+            args = {}
+            pos = m.end()
+            continue
+        tok = m.group(0)
+        if tok in ("</atem:invoke>", "</function>"):
+            if name is not None and tok in closes:
+                out.append(call_text(name, json.dumps(args, ensure_ascii=False)))
+                name = None
+                closes = ()
+                args = {}
+            pos = m.end()
+            continue
+        if name is None:
+            pos = m.end()
+            continue
+        if tok == "<arguments>":
+            end = _find_args_end(block, m.end(), eof_ok=True)
+            if end is None or end < 0:
+                return out
+            raw_args = block[m.end():end]
             try:
-                params = json.loads(value)
+                params = json.loads(raw_args)
             except ValueError:
-                params = {"input": value.strip()}
-            return params if isinstance(params, dict) else {"input": params}
-    return {k: _coerced(v, _declares(types, k)) for _, _, k, v, _ in scanned}
-
-
-def calls_in(block: str, types: dict | None = None) -> list[str]:
-    """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke`,
-    `<function=F`, `<function name=F`) takes the text up to the next opener, so whichever spelling of parameters follows is
-    read by `_params` (JSON in `<arguments>`, or `<parameter=K`, or `<atem:parameter name=K`).  An invocation without its
-    matching closing tag is rejected and never emitted."""
-    out: list[str] = []
-    spans = [(a, b) for a, b, _, _, _ in _scan(block)]       # an opener inside a value is the value's text
-    inside = lambda i: any(a <= i < b for a, b in spans)
-    ms = [m for m in _OPENS.finditer(block) if not inside(m.start())]
-    for i, m in enumerate(ms):
-        name = next(g for g in m.groups() if g)
-        inner = block[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(block)]
-        closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
-        if not any(c in inner for c in closes):
-            continue                                          # incomplete invocation: text, never a call
-        out.append(call_text(name, json.dumps(_params(inner, (types or {}).get(name.strip())), ensure_ascii=False)))
-    return out
+                params = raw_args.strip()
+            args = params if isinstance(params, dict) else {"input": params}
+            pos = end + len("</arguments>")
+            continue
+        pm = _PARAM_OPEN.match(block, m.start())
+        if not pm:
+            pos = m.end()
+            continue
+        if pm.group(1) is not None:
+            key = pm.group(1)
+            close_tag, after_tags = "</atem:parameter>", _ATEM_AFTER_PARAM
+        else:
+            key = pm.group(2)
+            close_tag, after_tags = "</parameter>", _XML_AFTER_PARAM
+        end = _find_param_end(block, pm.end(), close_tag, after_tags, eof_ok=True)
+        if end is None or end < 0:
+            return out  # truncated parameter, including any example tags inside it
+        value = block[pm.end():end]
+        args[key] = value if is_string and is_string(name, key) else _typed(value)
+        pos = end + len(close_tag)
 
 
 calls_of = calls_xml = calls_in
@@ -297,38 +328,50 @@ def _hold(buf: str, tags: tuple[str, ...]) -> int:
     return -1
 
 
-def _hold_opener(buf: str) -> int:
-    """The index of a bare opener's open-angle still arriving at the end of `buf` (-1: none): no call text leaks before its tag.
-    (`_hold_bare` is the same rule under its older name.)"""
-    i = buf.rfind("<")
-    if i < 0:
-        return -1
-    tail = buf[i:]
-    if ">" in tail:
-        return -1
-    return i if any(t.startswith(tail) or tail.startswith(t) for t in _BARE_OPEN_PREFIXES) else -1
-
-
-_hold_bare = _hold_opener
+def _hold_bare(buf: str) -> int:
+    """Earliest index of an incomplete bare invocation opener (`<atem:invoke ...`, `<function=...`) near the end of `buf`."""
+    best = _hold(buf, _BARE_OPEN_PREFIXES)
+    for p in _BARE_OPEN_PREFIXES:
+        idx = buf.rfind(p)
+        if idx >= 0 and buf.find(">", idx) < 0 and len(buf) - idx <= MAX_HEADER:
+            if best < 0 or idx < best:
+                best = idx
+    return best
 
 
 def _header_ok(b: str) -> bool:
     """`b` can still become a channel header (`<|start|>assistant to=NAME<|message|>`, sometimes without the `<|start|>assistant` part)."""
+    if not b:
+        return True
     if _START.startswith(b):
         return True
     h = (b[len(_START):] if b.startswith(_START) else b).lstrip()
-    return h == "" or "to=".startswith(h) or h.startswith("to=") or "assistant".startswith(h) or h.startswith("assistant")
+    if h == "" or "to=".startswith(h):
+        return True
+    if not h.startswith("to="):
+        return False
+    rec = h[3:]
+    idx = rec.find("<")
+    if idx >= 0:
+        tag_part = rec[idx:]
+        if not MSG.startswith(tag_part):
+            return False
+        rec = rec[:idx]
+    # Recipient must be a single non-whitespace token (optional trailing whitespace before <|message|>).
+    rec_stripped = rec.rstrip()
+    if not rec_stripped:
+        return True
+    return not any(ch.isspace() for ch in rec_stripped)
 
 
 class MuseDialect:
     """Stateful: one per reply."""
 
-    def __init__(self, tools=None):
+    def __init__(self, is_string=None):
+        self.is_string = is_string
         self.state = "lead"          # lead | reasoning | content | tool | end
         self.buf = ""
         self.recipient = ""
-        self.types = tool_types(tools)
-        self._call_seen = {}         # call text -> "reasoning" | "channel": a repeat across the channel split is one tool use
         self._in_fence = False
         self._in_inline_ticks = 0
         self._in_quote = ""
@@ -355,18 +398,6 @@ class MuseDialect:
         self._prev_char = text[-1]
         self._at_line_start = (text[-1] == "\n")
 
-    def _emit_calls(self, out: list, calls: list[str], *, from_reasoning: bool) -> None:
-        """Calls as the XML texts OutputParser reads.  The same call written both bare in `to=self` and again in a
-        tool or answer channel is one tool use: the repeat is dropped, and so is a reasoning call that repeats one
-        the tool channel already ran (never two events for one call)."""
-        kind = "reasoning" if from_reasoning else "channel"
-        for c in calls:
-            seen = self._call_seen.get(c)
-            if seen is not None and seen != kind:
-                continue
-            self._call_seen[c] = kind
-            out.append(("content", c))
-
     @property
     def in_reasoning(self) -> bool:
         return self.state == "reasoning"
@@ -388,8 +419,33 @@ class MuseDialect:
                 if k != "boundary" and t]
 
     # ------------------------------------------------------------------ the stream
+    def _pass(self, out: list, kind: str, tags: tuple[str, ...]) -> bool:
+        """Emit `buf` up to the next tag (its unclosed tail waits): True when something moved."""
+        i, tag = _earliest(self.buf, tags)
+        if tag is None:
+            cut = _hold(self.buf, tags)
+            if cut < 0:
+                if self.buf:
+                    out.append((kind, self.buf))
+                    self.buf = ""
+                    return True
+                return False
+            if cut:
+                out.append((kind, self.buf[:cut]))
+                self.buf = self.buf[cut:]
+                return True
+            return False
+        if i:
+            out.append((kind, self.buf[:i]))
+        self.buf = self.buf[i + len(tag):]
+        if tag in (EOM, EOT):
+            self.state = "lead" if tag == EOM else "end"
+            self._reset_content_state()
+            out.append(("boundary", ""))
+        return True
+
     def _consume_pending_wrapper_close(self, out: list, *, final: bool) -> bool | None:
-        """Handle optional orphan `</atem:function_calls>` following hybrid `<function ...</atem:invoke>`.
+        """Handle optional orphan `</atem:function_calls>` following hybrid `<function ...></atem:invoke>`.
         Returns True if state moved, False if waiting for more input, None if nothing pending."""
         if not self._pending_calls_close:
             return None
@@ -436,178 +492,124 @@ class MuseDialect:
         if pend is not None:
             return pend
         if self.state == "lead":
-            return self._step_lead(out)
-        if self.state in ("reasoning", "content"):
-            return self._pass_channel(out, final=final, reasoning=self.state == "reasoning")
-        if self.state == "tool":
-            return self._step_tool(out)
-        return False
-
-    def _step_lead(self, out: list) -> bool:
-        while True:                                      # a channel end with no channel after it is no text
-            if self.buf.startswith(EOM):
-                self.buf = self.buf[len(EOM):]
-            elif self.buf.startswith(EOT):
-                self.buf = self.buf[len(EOT):]
-                self.state = "end"
+            if not self.buf:
+                return False
+            i = self.buf.find(MSG)
+            if i >= 0:
+                head = self.buf[:i]
+                hm = _HEADER_RE.match(head)
+                if hm is not None and len(head) <= MAX_HEADER:
+                    self.buf = self.buf[i + len(MSG):]
+                    self.recipient = hm.group(1)
+                    self.state = ("reasoning" if self.recipient == "self" else
+                                  "tool" if self.recipient not in ("user", "commentary") else "content")
+                    self._reset_content_state()
+                    return True
+                # `<|message|>` appeared after non-header prose: stay in content mode without stripping it.
+                self.state = "content"
                 return True
-            elif _hold(self.buf, (EOM, EOT)) == 0:
-                return False                             # a half tag waits
-            else:
-                break
-        if not self.buf:
-            return False
-        i = self.buf.find(MSG)
-        if i >= 0:
-            head = self.buf[:i]
-            hm = _HEADER_RE.match(head) if len(head) <= MAX_HEADER else None
-            if hm is not None:
-                self.buf = self.buf[i + len(MSG):]
-                self.recipient = hm.group(1).strip().strip("\"'")
-                self.state = ("reasoning" if self.recipient == "self" else
-                              "tool" if self.recipient and self.recipient not in ("user", "commentary") else "content")
-                self._reset_content_state()
+            if len(self.buf) <= MAX_HEADER and _header_ok(self.buf):
+                return False                                     # the header is still arriving
+            if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None or _OPENS.search(self.buf) is not None:
+                self.state = "content"                           # no header but a call: the content pass reads it
                 return True
-            # `<|message|>` after non-header prose: the head is text (with its literal marker), never a channel
-            self.state = "content"
-            return True
-        if len(self.buf) <= MAX_HEADER and _header_ok(self.buf):
-            return False                                     # the header is still arriving
-        if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None:
-            self.state = "content"                           # no header but a call: the content pass reads it
-            return True
-        bare = _OPENS.search(self.buf)
-        if bare is not None:                                 # ... and so does a bare function opener
-            if bare.start():
-                self._emit_content(out, self.buf[:bare.start()])
-                self.buf = self.buf[bare.start():]
-                return True
-            self.state = "content"
-            return True
-        cut = _hold_opener(self.buf)
-        if cut >= 0:                                         # a bare opener still arriving waits with it
-            if cut:
-                self._emit_content(out, self.buf[:cut])
-                self.buf = self.buf[cut:]
-                return True
-            return False
-        self._emit_content(out, self.buf)                    # no header: the reply is plain content
-        self.buf = ""
-        self.state = "content"
-        return True
-
-    def _block_end(self, close: str, start: int = 0) -> int:
-        """`close`'s first index at or after `start` that is not inside a parameter or `<arguments>` value."""
-        spans = [(a, b) for a, b, _, _, _ in _scan(self.buf)]
-        j = self.buf.find(close, start)
-        while j >= 0 and any(a <= j < b for a, b in spans):
-            j = self.buf.find(close, j + 1)
-        return j
-
-    def _block_end_any(self, open_len: int, closes: tuple[str, ...]) -> tuple[int, str | None]:
-        """Earliest close tag in `closes` after `open_len` that is not inside a parameter value."""
-        spans = [(a, b) for a, b, _, _, _ in _scan(self.buf)]
-        best, which = -1, None
-        for c in closes:
-            j = self.buf.find(c, open_len)
-            while j >= 0 and any(a <= j < b for a, b in spans):
-                j = self.buf.find(c, j + 1)
-            if j >= 0 and (best < 0 or j < best):
-                best, which = j, c
-        return best, which
-
-    def _boundary_out(self, out: list, upto: int, tag: str, *, reasoning: bool) -> None:
-        """Release `buf[:upto]` at a channel boundary (an unclosed call block is text, as written), then the boundary."""
-        if upto:
-            self._emit_content(out, self.buf[:upto], kind="reasoning" if reasoning else "literal")
-        self.buf = self.buf[upto + len(tag):]
-        self.state = "lead" if tag == EOM else "end"
-        self._reset_content_state()
-        out.append(("boundary", ""))
-
-    def _step_tool(self, out: list) -> bool:
-        i = self.buf.find(CALLS_OPEN)
-        t = self.buf.find(TOOL_OPEN)
-        m = _OPENS.search(self.buf)
-        k, tag = _earliest(self.buf, (EOM, EOT))
-        opens = [x for x in (i, t) if x >= 0]
-        if m is not None:
-            opens.append(m.start())
-        fo = min(opens) if opens else -1
-        # a wrapper's close with no open anywhere before it: a stray protocol tag, not text
-        _, close = _earliest(self.buf, (CALLS_CLOSE, TOOL_CLOSE))
-        j = self.buf.find(close) if close else -1
-        if j >= 0 and (fo < 0 or j < fo) and (k < 0 or j < k):
-            if j:
-                self._emit_content(out, self.buf[:j])
-            self.buf = self.buf[j + len(close):]
-            return True
-        # a channel terminator before any opener ends the channel first
-        if tag is not None and (fo < 0 or k < fo):
-            self._boundary_out(out, k, tag, reasoning=False)
-            return True
-        if t >= 0 and (i < 0 or t < i) and (m is None or t < m.start()):   # the answer's own wrapper: the content pass reads it
-            self.state = "content"
-            return True
-        if m is not None and (i < 0 or m.start() < i):        # a bare call in the tool channel, no wrapper
-            if m.start():
-                self._emit_content(out, self.buf[:m.start()])   # prose before the call is content
-                self.buf = self.buf[m.start():]
-                return True
-            return self._bare_call(out)
-        if i < 0:
-            cut = _hold(self.buf, (EOM, EOT, TOOL_OPEN, CALLS_OPEN, CALLS_CLOSE, TOOL_CLOSE))
-            bcut = _hold_opener(self.buf)
+            cut = _hold(self.buf, (MSG, EOM, EOT, TOOL_OPEN, CALLS_OPEN))
+            bcut = _hold_bare(self.buf)
             if bcut >= 0 and (cut < 0 or bcut < cut):
                 cut = bcut
-            if cut < 0:
-                if self.buf:
-                    self._emit_content(out, self.buf)
-                    self.buf = ""
-                    return True
-                return False
-            if cut:
+            if cut > 0:
                 self._emit_content(out, self.buf[:cut])
                 self.buf = self.buf[cut:]
-                return True
-            return False
-        if i:
-            self._emit_content(out, self.buf[:i])
-            self.buf = self.buf[i:]
+            elif cut < 0:
+                self._emit_content(out, self.buf)                # no header: the reply is plain content
+                self.buf = ""
+            self.state = "content"
             return True
-        j = self._block_end(CALLS_CLOSE)
-        if j < 0:
-            if k >= 0 and tag == EOM:                          # unclosed wrapper ended at a channel boundary: text, as written
-                self._boundary_out(out, k, tag, reasoning=False)
+        if self.state == "reasoning":
+            # Keep reasoning strictly as reasoning: never synthesize tool events from quoted/fenced blocks in to=self.
+            return self._pass(out, "reasoning", (EOM, EOT))
+        if self.state == "content":
+            return self._pass_content(out, final=final)
+        if self.state == "tool":
+            k, tag = _earliest(self.buf, (EOM, EOT))
+            i = self.buf.find(CALLS_OPEN)
+            m = _OPENS.search(self.buf)
+            first_open = i
+            if m is not None and (first_open < 0 or m.start() < first_open):
+                first_open = m.start()
+            # Always handle a channel terminator before inspecting any invocation opener past it.
+            if tag is not None and (first_open < 0 or k < first_open):
+                if k:
+                    self._emit_content(out, self.buf[:k])
+                self.buf = self.buf[k + len(tag):]
+                self.state = "lead" if tag == EOM else "end"
+                self._reset_content_state()
+                out.append(("boundary", ""))
                 return True
-            return False                                       # half-written: it waits (through EOT too: finish() flushes it)
-        body = self.buf[:j + len(CALLS_CLOSE)]
-        self.buf = self.buf[j + len(CALLS_CLOSE):]
-        calls = calls_in(body, self.types)
-        self._emit_calls(out, calls, from_reasoning=False)
-        if not calls:
-            self._emit_content(out, body, kind="literal")      # a call block nothing could read: text, never recovery
-        return True
+            if m is not None and (i < 0 or m.start() < i):        # a bare call in the tool channel, no wrapper
+                if m.start():
+                    self._emit_content(out, self.buf[:m.start()])   # prose before the call is content
+                    self.buf = self.buf[m.start():]
+                    return True
+                return self._bare_call(out)
+            if i < 0:
+                cut = _hold(self.buf, (EOM, EOT, CALLS_OPEN))
+                bcut = _hold_bare(self.buf)
+                if bcut >= 0 and (cut < 0 or bcut < cut):
+                    cut = bcut
+                if cut < 0:
+                    if self.buf:
+                        self._emit_content(out, self.buf)
+                        self.buf = ""
+                        return True
+                    return False
+                if cut > 0:
+                    self._emit_content(out, self.buf[:cut])
+                    self.buf = self.buf[cut:]
+                    return True
+                return False
+            if i:
+                self._emit_content(out, self.buf[:i])
+                self.buf = self.buf[i:]
+                return True
+            j = _find_block_end(self.buf, len(CALLS_OPEN), CALLS_CLOSE)
+            if j < 0:
+                if k >= 0:                                        # unclosed wrapper ended at channel boundary
+                    self._emit_content(out, self.buf[:k], kind="literal")
+                    self.buf = self.buf[k + len(tag):]
+                    self.state = "lead" if tag == EOM else "end"
+                    self._reset_content_state()
+                    out.append(("boundary", ""))
+                    return True
+                return False
+            body = self.buf[:j + len(CALLS_CLOSE)]
+            self.buf = self.buf[j + len(CALLS_CLOSE):]
+            calls = calls_in(body, self.is_string)
+            for c in calls:
+                self._emit_content(out, c)
+            if not calls:
+                self._emit_content(out, body, kind="literal")    # rejected call block: never enter recovery
+            return True
+        return False
 
-    def _bare_call(self, out: list, *, reasoning: bool = False) -> bool:
-        """`self.buf` starts at a bare opener (ATEM invoke or function tag): emit its own complete call.
-        A literal closing tag inside a value never terminates the call early.  Prose after the invoke's close stays
-        in the buffer.  An incomplete invocation is literal text, never a call."""
+    def _bare_call(self, out: list) -> bool:
+        """`self.buf` starts at a bare opener (`<atem:invoke>` / `<function=...>`): emit its own complete call.
+        Uses parameter-aware close scanning so literal closing tags in values never terminate the call early.
+        Prose after the invoke's close stays in the buffer. Incomplete invocations emit as literal text."""
         m = _OPENS.match(self.buf)
         if m is None:
             return False
         closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
-        j, close_tag = self._block_end_any(m.end(), closes)
+        j, close_tag = _find_block_end_any(self.buf, m.end(), closes)
         k, tag = _earliest(self.buf, (EOM, EOT))
         if j < 0 or (tag is not None and k < j):
             if tag is None:
-                return False                                # a bare call runs to its close or the channel's end
+                return False                                # a bare call runs to its close or channel's end
             block = self.buf[:k]
             self.buf = self.buf[k + len(tag):]
             self.state = "lead" if tag == EOM else "end"
             self._reset_content_state()
-            self._emit_content(out, block,
-                               kind="reasoning" if reasoning else "literal")   # incomplete invocation: never recovery
+            self._emit_content(out, block, kind="literal")  # incomplete invocation: bypass frontend recovery
             out.append(("boundary", ""))
             return True
         end = j + len(close_tag)
@@ -616,17 +618,16 @@ class MuseDialect:
         if m.group(1) is None and close_tag == "</atem:invoke>":
             self._pending_calls_close = True
             self._pending_ws = ""
-        calls = calls_in(block, self.types)
-        self._emit_calls(out, calls, from_reasoning=reasoning)
+        calls = calls_in(block, self.is_string)
+        for c in calls:
+            self._emit_content(out, c)
         if not calls:
-            self._emit_content(out, block, kind="reasoning" if reasoning else "literal")
+            self._emit_content(out, block, kind="literal")
         return True
 
-    def _pass_channel(self, out: list, *, final: bool = False, reasoning: bool = False) -> bool:
-        """Content (or reasoning) up to the next tag; fenced code blocks, inline code, blockquotes and quoted
-        examples emit as literal text so frontend recovery never executes them.  In the reasoning channel a bare
-        call is still surfaced (`_emit_calls`); everything else keeps the channel's own kind."""
-        kind = "reasoning" if reasoning else "content"
+    def _pass_content(self, out: list, *, final: bool = False) -> bool:
+        """Content up to the next tag; fenced code blocks, inline code, blockquotes, quoted examples,
+        and rejected calls emit as 'literal' so frontend recovery never executes them."""
         if not self.buf:
             return False
         fence = "```"
@@ -637,15 +638,15 @@ class MuseDialect:
             if tag is None:
                 cut = _hold(self.buf, tags)
                 if cut < 0:
-                    self._emit_content(out, self.buf, kind=kind if reasoning else "literal")
+                    self._emit_content(out, self.buf, kind="literal")
                     self.buf = ""
                     return True
                 if cut:
-                    self._emit_content(out, self.buf[:cut], kind=kind if reasoning else "literal")
+                    self._emit_content(out, self.buf[:cut], kind="literal")
                     self.buf = self.buf[cut:]
                     return True
                 return False
-            self._emit_content(out, self.buf[:i] + (fence if tag == fence else ""), kind=kind if reasoning else "literal")
+            self._emit_content(out, self.buf[:i] + (fence if tag == fence else ""), kind="literal")
             self.buf = self.buf[i + len(tag):]
             if tag == fence:
                 self._in_fence = False
@@ -662,20 +663,20 @@ class MuseDialect:
             if tag is None:
                 cut = _hold(self.buf, tags)
                 if cut < 0:
-                    self._emit_content(out, self.buf, kind=kind if reasoning else "literal")
+                    self._emit_content(out, self.buf, kind="literal")
                     self.buf = ""
                     return True
                 if cut:
-                    self._emit_content(out, self.buf[:cut], kind=kind if reasoning else "literal")
+                    self._emit_content(out, self.buf[:cut], kind="literal")
                     self.buf = self.buf[cut:]
                     return True
                 return False
             if tag == closer:
-                self._emit_content(out, self.buf[:i + len(closer)], kind=kind if reasoning else "literal")
+                self._emit_content(out, self.buf[:i + len(closer)], kind="literal")
                 self.buf = self.buf[i + len(closer):]
                 self._in_inline_ticks = 0
                 return True
-            self._emit_content(out, self.buf[:i], kind=kind if reasoning else "literal")
+            self._emit_content(out, self.buf[:i], kind="literal")
             self.buf = self.buf[i + len(tag):]
             self._reset_content_state()
             self.state = "lead" if tag == EOM else "end"
@@ -689,20 +690,20 @@ class MuseDialect:
             if tag is None:
                 cut = _hold(self.buf, tags)
                 if cut < 0:
-                    self._emit_content(out, self.buf, kind=kind if reasoning else "literal")
+                    self._emit_content(out, self.buf, kind="literal")
                     self.buf = ""
                     return True
                 if cut:
-                    self._emit_content(out, self.buf[:cut], kind=kind if reasoning else "literal")
+                    self._emit_content(out, self.buf[:cut], kind="literal")
                     self.buf = self.buf[cut:]
                     return True
                 return False
             if tag == q:
-                self._emit_content(out, self.buf[:i + 1], kind=kind if reasoning else "literal")
+                self._emit_content(out, self.buf[:i + 1], kind="literal")
                 self.buf = self.buf[i + 1:]
                 self._in_quote = ""
                 return True
-            self._emit_content(out, self.buf[:i], kind=kind if reasoning else "literal")
+            self._emit_content(out, self.buf[:i], kind="literal")
             self.buf = self.buf[i + len(tag):]
             self._reset_content_state()
             self.state = "lead" if tag == EOM else "end"
@@ -715,21 +716,21 @@ class MuseDialect:
             if tag is None:
                 cut = _hold(self.buf, tags)
                 if cut < 0:
-                    self._emit_content(out, self.buf, kind=kind if reasoning else "literal")
+                    self._emit_content(out, self.buf, kind="literal")
                     self.buf = ""
                     return True
                 if cut:
-                    self._emit_content(out, self.buf[:cut], kind=kind if reasoning else "literal")
+                    self._emit_content(out, self.buf[:cut], kind="literal")
                     self.buf = self.buf[cut:]
                     return True
                 return False
             if tag == "\n":
-                self._emit_content(out, self.buf[:i + 1], kind=kind if reasoning else "literal")
+                self._emit_content(out, self.buf[:i + 1], kind="literal")
                 self.buf = self.buf[i + 1:]
                 self._in_blockquote = False
                 self._at_line_start = True
                 return True
-            self._emit_content(out, self.buf[:i], kind=kind if reasoning else "literal")
+            self._emit_content(out, self.buf[:i], kind="literal")
             self.buf = self.buf[i + len(tag):]
             self._reset_content_state()
             self.state = "lead" if tag == EOM else "end"
@@ -743,17 +744,17 @@ class MuseDialect:
                 sp += 1
             if sp == len(self.buf):
                 if final:
-                    self._emit_content(out, self.buf, kind=kind)
+                    self._emit_content(out, self.buf)
                     self.buf = ""
                     return True
                 return False
             if self.buf[sp] == ">":
-                self._emit_content(out, self.buf[:sp + 1], kind=kind if reasoning else "literal")
+                self._emit_content(out, self.buf[:sp + 1], kind="literal")
                 self.buf = self.buf[sp + 1:]
                 self._in_blockquote = True
                 return True
             if self.buf[sp] == "\n":
-                self._emit_content(out, self.buf[:sp + 1], kind=kind)
+                self._emit_content(out, self.buf[:sp + 1])
                 self.buf = self.buf[sp + 1:]
                 return True
             self._at_line_start = False
@@ -762,7 +763,7 @@ class MuseDialect:
         tags = (EOM, EOT, TOOL_OPEN, CALLS_OPEN)
         i, tag = _earliest(self.buf, tags)
         bare = _OPENS.search(self.buf)
-        bcut = _hold_opener(self.buf)
+        bcut = _hold_bare(self.buf)
         best_pos = i if tag is not None else -1
         best_kind = "tag" if tag is not None else None
 
@@ -777,8 +778,8 @@ class MuseDialect:
         if bt_idx >= 0 and (best_pos < 0 or bt_idx < best_pos):
             best_pos, best_kind = bt_idx, "tick"
 
-        # Find an opening quote followed by an open-angle, not preceded by a word character (avoids apostrophes like
-        # I'm), never scanning into an incomplete bare invocation opener such as an ATEM invoke with a name attribute.
+        # Find an opening quote `'<` or `"<` not preceded by a word character (avoids apostrophes like I'm),
+        # never scanning into an incomplete bare invocation opener such as `<atem:invoke name="...`.
         for idx, ch in enumerate(self.buf):
             if best_pos >= 0 and idx >= best_pos:
                 break
@@ -790,7 +791,7 @@ class MuseDialect:
                     if idx + 1 >= len(self.buf):
                         if not final:
                             if idx > 0:
-                                self._emit_content(out, self.buf[:idx], kind=kind)
+                                self._emit_content(out, self.buf[:idx])
                                 self.buf = self.buf[idx:]
                                 return True
                             return False
@@ -803,29 +804,29 @@ class MuseDialect:
             if bcut >= 0 and (cut < 0 or bcut < cut):
                 cut = bcut
             if cut < 0:
-                self._emit_content(out, self.buf, kind=kind)
+                self._emit_content(out, self.buf)
                 self.buf = ""
                 return True
             if cut:
-                self._emit_content(out, self.buf[:cut], kind=kind)
+                self._emit_content(out, self.buf[:cut])
                 self.buf = self.buf[cut:]
                 return True
             return False
 
         if best_pos > 0:
-            self._emit_content(out, self.buf[:best_pos], kind=kind)
+            self._emit_content(out, self.buf[:best_pos])
             self.buf = self.buf[best_pos:]
             return True
 
         if best_kind == "nl":
-            self._emit_content(out, "\n", kind=kind)
+            self._emit_content(out, "\n")
             self.buf = self.buf[1:]
             self._at_line_start = True
             return True
 
         if best_kind == "quote":
             q = self.buf[0]
-            self._emit_content(out, q, kind=kind if reasoning else "literal")
+            self._emit_content(out, q, kind="literal")
             self.buf = self.buf[1:]
             self._in_quote = q
             return True
@@ -838,7 +839,7 @@ class MuseDialect:
                 return False
             ticks = self.buf[:run]
             self.buf = self.buf[run:]
-            self._emit_content(out, ticks, kind=kind if reasoning else "literal")
+            self._emit_content(out, ticks, kind="literal")
             if run >= 3:
                 self._in_fence = True
             else:
@@ -846,7 +847,7 @@ class MuseDialect:
             return True
 
         if best_kind == "bare":
-            return self._bare_call(out, reasoning=reasoning)
+            return self._bare_call(out)
 
         # best_kind == "tag"
         if tag in (EOM, EOT):
@@ -856,22 +857,24 @@ class MuseDialect:
             out.append(("boundary", ""))
             return True
         close = TOOL_CLOSE if tag == TOOL_OPEN else CALLS_CLOSE
-        j = self._block_end(close, len(tag))
+        j = _find_block_end(self.buf, len(tag), close)
         k, btag = _earliest(self.buf, (EOM, EOT))
         if k >= 0 and (j < 0 or k < j):
-            if btag == EOT and j < 0:
-                return False      # the turn ends mid-call: the text waits for finish(), never leaks its end token
-            self._boundary_out(out, k, btag, reasoning=reasoning)
+            self._emit_content(out, self.buf[:k], kind="literal")
+            self.buf = self.buf[k + len(btag):]
+            self.state = "lead" if btag == EOM else "end"
+            self._reset_content_state()
+            out.append(("boundary", ""))
             return True
         if j < 0:
             return False                                     # half-written: it waits for the rest
         block = self.buf[:j + len(close)]
         self.buf = self.buf[j + len(close):]
-        calls = calls_in(block, self.types)
-        self._emit_calls(out, calls, from_reasoning=reasoning)
+        calls = calls_in(block, self.is_string)
+        for c in calls:
+            self._emit_content(out, c)
         if not calls:
-            self._emit_content(out, block,
-                               kind="reasoning" if reasoning else "literal")   # unreadable or non-call: text, never recovery
+            self._emit_content(out, block, kind="literal")   # rejected block: bypass frontend recovery
         return True
 
     def _flush(self, out: list) -> None:
@@ -881,15 +884,11 @@ class MuseDialect:
         self._pending_calls_close = False
         if not self.buf or self.state == "end":
             self.buf = ""
-            self.state = "end"
             return
-        text = self.buf.replace(EOT, "").replace(EOM, "")    # the turn's and the channel's end tokens are never text
+        if self.state == "reasoning":
+            out.append(("reasoning", self.buf))
+        elif self._in_fence or self._in_inline_ticks or self._in_quote or self._in_blockquote:
+            self._emit_content(out, self.buf, kind="literal")
+        else:
+            self._emit_content(out, self.buf)
         self.buf = ""
-        if text:
-            if self.state == "reasoning":
-                out.append(("reasoning", text))
-            elif self._in_fence or self._in_inline_ticks or self._in_quote or self._in_blockquote:
-                self._emit_content(out, text, kind="literal")
-            else:
-                self._emit_content(out, text)
-        self.state = "end"

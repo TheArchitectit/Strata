@@ -159,7 +159,7 @@ async function loadHealth() {
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     StrataExperts.init({headers, timeStr});
-    StrataExperts.probe().then((on) => { $("tab-btn-experts").hidden = !on; if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+    StrataExperts.probe().then((on) => { $("tab-btn-experts").hidden = !on; if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });
   } catch (e) {
     setTimeout(loadHealth, 2000);
   }
@@ -1679,7 +1679,7 @@ function addFiles(files) {
         const entry = {kind: "image", name: f.name || tr("file.pasted", "pasted image"), url};
         attachments.push(entry);
         renderAttachments();
-        StrataHistory.makeThumb(url, thumbDeps).then((thumb) => { if (thumb) entry.thumb = thumb; });  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+        StrataHistory.makeThumb(url, thumbDeps).then((thumb) => { if (thumb) entry.thumb = thumb; });
       };
       r.readAsDataURL(f);
       continue;
@@ -1909,7 +1909,7 @@ async function start() {
     $("input").value = startQuestion;
     autosize();
   }
-  loadHealth().then(loadMcp);  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+  loadHealth().then(loadMcp);
   showTab(location.hash.slice(1) || "chat");
   if (startQuestion && tab === "chat") $("input").focus();
   poll();

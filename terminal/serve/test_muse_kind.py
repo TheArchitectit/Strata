@@ -30,6 +30,15 @@ class DetectTest(unittest.TestCase):
         self.assertFalse(K.is_muse_exe("build/strata-muse-ref.exe"))
         self.assertFalse(K.is_muse_exe(r"C:\bin\strata-glimmer-ref.exe"))
 
+    def test_projected_image_protocol(self):
+        self.assertTrue(K.uses_muse_reader(K.REFERENCE))
+        self.assertTrue(K.uses_muse_reader("/opt/strata-muse"))
+        self.assertTrue(K.uses_muse_reader(r"C:\bin\Strata-Muse.exe"))
+        self.assertTrue(K.is_muse_exe("strata-glimmer"))
+        for exe in ("strata-glimmer", "strata-glimmer.exe", "strata-muse-ref", "strata-muse-ref.exe", None):
+            with self.subTest(exe=exe):
+                self.assertFalse(K.uses_muse_reader(exe))
+
     def test_other_engines(self):
         self.assertFalse(K.is_muse(None))
         self.assertFalse(K.is_muse({}))
@@ -78,23 +87,6 @@ class RefuseTest(unittest.TestCase):
                 K.refuse(engine, req)
         K.refuse(engine, {"logprobs": False, "logit_bias": {}})
         K.refuse(type("E", (), {"muse_engine": False})(), {"logprobs": True})
-
-
-class UnifiedBinaryTest(unittest.TestCase):
-    def test_image_protocol_follows_actual_dispatch(self):
-        self.assertTrue(K.uses_muse_reader_cfg("/opt/strata", ["--model", "Muse.gguf"]))
-        self.assertFalse(K.uses_muse_reader_cfg("/opt/strata", ["--glimmer", "--model", "Muse.gguf"]))
-        self.assertTrue(K.uses_muse_reader_cfg("/opt/strata-muse.exe", []))
-        self.assertFalse(K.uses_muse_reader_cfg("C:/bin/strata-glimmer.exe", []))
-
-    def test_generic_strata_exe_is_kept_for_muse_models(self):
-        # the unified strata binary runs Muse Glimmer in-process: arch is filled in, exe is not rewritten to a component
-        from serve import server
-        for exe in ("/opt/strata-muse", "strata", "/opt/strata", "component:strata-engine"):
-            cfg = {"exe": exe, "args": ["--model", "/models/muse-glimmer-1.5-30b.gguf"]}
-            server._autocorrect_shape_config(cfg)
-            self.assertEqual(cfg["arch"], K.ARCH)
-            self.assertEqual(cfg["exe"], exe)
 
 
 class ServeParityTest(unittest.TestCase):

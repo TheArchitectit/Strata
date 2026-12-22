@@ -2,7 +2,6 @@
 No engine, no server: the dialect is pure text in, typed chunks out."""
 from __future__ import annotations
 
-import json
 import sys
 import tempfile
 import unittest
@@ -100,12 +99,9 @@ class DialectTest(unittest.TestCase):
         for size in (1, 5, len(text)):
             self.assertEqual(chunks(text, size), want, size)
 
-    def test_a_call_written_in_the_reasoning_channel_is_surfaced(self):
-        # Deliberate divergence from the community fork's stays-reasoning reading: this
-        # family sometimes writes its only call inside to=self, and hiding it there drops
-        # the request.  The same call repeated in another channel is one tool use (deduped).
+    def test_a_call_written_in_the_reasoning_channel_stays_reasoning(self):
         text = " to=self" + MSG + "thinking" + CALL_BODY + "<|eot|>"
-        self.assertEqual(chunks(text), [("reasoning", "thinking"), ("content", CALL_XML)])
+        self.assertEqual(chunks(text), [("reasoning", "thinking" + CALL_BODY)])
 
     def test_prose_after_a_bare_invoke_is_kept(self):
         text = (" to=get_weather" + MSG + '<atem:invoke name="get_weather">'
@@ -120,16 +116,10 @@ class DialectTest(unittest.TestCase):
 
     def test_a_half_written_call_is_never_emitted_without_its_close(self):
         d = D.MuseDialect()
+        body = CALL[CALL.index(CALLS := "<atem:function_calls>"):CALL.index("</atem:function_calls>")]
         self.assertEqual(d.feed_channels(CALL[:CALL.index("</atem:function_calls>")]), [])
-        self.assertEqual(d.feed_channels(CALL[CALL.index("</atem:function_calls>"):]),
-                         [("content", CALL_XML)])
-
-
-    def test_an_unfinished_call_at_the_turn_end_flushes_as_raw_text(self):
-        d = D.MuseDialect()
-        body = CALL[CALL.index(D.CALLS_OPEN):CALL.index(D.CALLS_CLOSE)]
-        self.assertEqual(d.feed_channels(CALL[:CALL.index(D.CALLS_CLOSE)]), [])
         self.assertEqual(d.feed_channels("", final=True), [("content", body)])
+
 
 XML_CALL = ('<tool_call>\n<function=bash>\n<arguments>{"command": "ls -la /"}</arguments>\n'
             "</function>\n</tool_call>")
@@ -386,119 +376,6 @@ class ForceEffortAndBudgetTest(unittest.TestCase):
         ev += p.finish()
         self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "thinking")
         self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "The answer.")
-
-
-class DeclaredTypeAndNestedOpenerTest(unittest.TestCase):
-    """An opener inside a parameter value is text, not a second call; a declared string stays text."""
-
-    def _parse(self, body):
-        from serve.frontend import MuseOutputParser
-        tools = [{"name": "echo", "parameters": {"type": "object", "required": ["text"],
-                                                  "properties": {"text": {"type": "string"}}}}]
-        p = MuseOutputParser(tools=tools, declared_only=True, stream_tools=True)
-        text = " to=echo<|message|>" + body + "<|eom|>"
-        events = []
-        for i in range(0, len(text), 7):
-            events.extend(p.feed(text[i:i + 7]))
-        events.extend(p.finish("stop"))
-        return [e.call.arguments for e in events if e.kind == "tool_call"]
-
-    def test_opener_inside_a_value_is_one_call(self):
-        opener = '<atem:invoke name="echo">'
-        body = ('<atem:function_calls>' + opener + '<atem:parameter name="text">Example: ' + opener +
-                '</atem:parameter></atem:invoke></atem:function_calls>')
-        self.assertEqual(self._parse(body), [{"text": 'Example: ' + opener}])
-
-    def test_a_declared_string_stays_text(self):
-        opener = '<atem:invoke name="echo">'
-        for value in ("true", '{"a":1}', "[1]"):
-            body = ('<atem:function_calls>' + opener + '<atem:parameter name="text">' + value +
-                    '</atem:parameter></atem:invoke></atem:function_calls>')
-            self.assertEqual(self._parse(body), [{"text": value}], value)
-
-    def test_a_nested_parameter_opener_inside_a_value_is_text(self):
-        opener = '<atem:invoke name="echo">'
-        inner = '<atem:parameter name="shadow">99</atem:parameter>'
-        body = ('<atem:function_calls>' + opener + '<atem:parameter name="text">x ' + inner +
-                '</atem:parameter></atem:invoke></atem:function_calls>')
-        self.assertEqual(self._parse(body), [{"text": 'x ' + inner}])
-
-    def test_a_declared_key_matches_case_and_hyphen_aliases(self):
-        types = {"max_tokens": "integer", "Temperature": "number"}
-        self.assertEqual(D._declares(types, "Max-Tokens"), "integer")
-        self.assertEqual(D._declares(types, "temperature"), "number")
-        self.assertEqual(D._declares(types, "max_tokens"), "integer")
-        self.assertIsNone(D._declares(types, "other"))
-        self.assertIsNone(D._declares(None, "other"))
-
-
-class AdversarialStreamTest(unittest.TestCase):
-    """The channel state machine and the call readers at every chunk edge: a held tag or opener never leaks as text,
-    a close tag inside a value is the value's text, and a stray protocol tag is no text at all."""
-
-    TOOLS = [{"name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}]
-
-    def every_split(self, text, want):
-        self.assertEqual(chunks(text), want, "whole")
-        for size in (1, 2, 3, 5, 7, 1000):
-            self.assertEqual(chunks(text, size), want, size)
-
-    def test_a_quoted_recipient_is_the_channel(self):
-        self.every_split(' to="self"' + MSG + "think<|eom|> to=\"user\"" + MSG + "hi<|eot|>",
-                         [("reasoning", "think"), ("content", "hi")])
-
-    def test_a_header_without_the_start_tag_is_the_header(self):
-        self.every_split("assistant to=user" + MSG + "hi<|eot|>", [("content", "hi")])
-
-    def test_a_stray_channel_end_is_no_text(self):
-        self.every_split(" to=user" + MSG + "hi<|eom|><|eot|>", [("content", "hi")])
-        self.every_split(" to=user" + MSG + "hi<|eom|><|eom|> to=user" + MSG + "again<|eot|>",
-                         [("content", "hiagain")])
-        self.every_split("<|eom|> to=user" + MSG + "hi<|eot|>", [("content", "hi")])
-
-    def test_a_bare_opener_split_across_chunks_is_one_call(self):
-        call = '<function=f><arguments>{}</arguments></function>'
-        self.every_split(" to=user" + MSG + "run " + call + "<|eot|>",
-                         [("content", "run "), ("content", whole("f", "{}"))])
-        self.every_split("run " + call + " tail", [("content", "run "), ("content", whole("f", "{}")),
-                                                   ("content", " tail")])
-
-    def test_a_close_tag_inside_a_value_is_text(self):
-        for closer, value in (("</atem:parameter>", "a </atem:parameter> b"),
-                              ("</arguments>", 'a </arguments> b'),
-                              ("</tool_call>", 'a </tool_call> b')):
-            body = ('<atem:function_calls><atem:invoke name="f">'
-                    f'<atem:parameter name="x">{value}</atem:parameter></atem:invoke></atem:function_calls>')
-            self.every_split(" to=f" + MSG + body + "<|eot|>",
-                             [("content", whole("f", '{"x": ' + json.dumps(value) + "}"))])
-            block = f'<tool_call><function=f><arguments>{{"x": {json.dumps(value)}}}</arguments></function></tool_call>'
-            self.every_split(" to=user" + MSG + block + "<|eot|>",
-                             [("content", whole("f", '{"x": ' + json.dumps(value) + "}"))])
-
-    def test_the_answer_wrapper_in_the_tool_channel_is_read(self):
-        block = '<tool_call><function=f><arguments>{}</arguments></function></tool_call>'
-        self.every_split(" to=f" + MSG + block + "<|eot|>", [("content", whole("f", "{}"))])
-
-    def test_a_stray_wrapper_close_after_a_bare_invoke_is_no_text(self):
-        invoke = '<atem:invoke name="f"><atem:parameter name="x">1</atem:parameter></atem:invoke>'
-        self.every_split(" to=f" + MSG + invoke + "</atem:function_calls>" + "after<|eot|>",
-                         [("content", whole("f", '{"x": "1"}')), ("content", "after")])
-
-    def test_both_parameter_spellings_of_one_call_are_read(self):
-        body = ('<atem:invoke name="f"><atem:parameter name="x">1</atem:parameter>'
-                "<parameter=y>2</parameter></atem:invoke>")
-        self.assertEqual(D.calls_in(body), [whole("f", '{"x": "1", "y": "2"}')])
-
-    def test_unterminated_call_at_the_end_holds_no_end_token_and_finishes(self):
-        d = D.MuseDialect()
-        self.assertEqual(d.feed_channels(" to=user" + MSG + "x<tool_call>junk<|eot|>"), [("content", "x")])
-        self.assertEqual(d.feed_channels("", final=True), [("content", "<tool_call>junk")])
-        self.assertEqual(d.state, "end")
-        self.assertEqual(d.feed_channels("more"), [])
-
-    def test_the_lead_state_reads_a_headerless_bare_call(self):
-        call = '<function=f><arguments>{"x": 1}</arguments></function>'
-        self.every_split(call + "<|eot|>", [("content", whole("f", '{"x": 1}'))])
 
 
 class UnclosedTagBoundaryTest(unittest.TestCase):

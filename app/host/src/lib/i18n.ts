@@ -1,4 +1,3 @@
-//! guardrails-allow-file PREVENT-002: string concatenation feeds a regular expression or display text, not SQL
 export const LANGUAGES=[{value:'en',label:'English'},{value:'zh',label:'中文（简体）'},{value:'ja',label:'日本語'},{value:'de',label:'Deutsch'},{value:'fr',label:'Français'},{value:'es',label:'Español'},{value:'ru',label:'Русский'},{value:'pt',label:'Português'},{value:'ko',label:'한국어'},{value:'he',label:'עברית'}] as const;
 export type Language=typeof LANGUAGES[number]['value'];
 type Catalog=Record<string,string>;
@@ -15,26 +14,26 @@ let englishLoading:Promise<void>|null=null;
 function ensureEnglish():Promise<void>{
  if(english)return Promise.resolve();
  englishLoading??=Promise.all([
-  import('../locales/en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/tune-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/tools-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/fix-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/gh-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/ui-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/engine-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/pick-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/df2-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/upd-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/r3-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/pic-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/gui-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/sav-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/net-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/dmg-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/guic-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/fixa-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/gtui-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
-  import('../locales/files-en.json').then(m=>m.default),  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+  import('../locales/en.json').then(m=>m.default),
+  import('../locales/tune-en.json').then(m=>m.default),
+  import('../locales/tools-en.json').then(m=>m.default),
+  import('../locales/fix-en.json').then(m=>m.default),
+  import('../locales/gh-en.json').then(m=>m.default),
+  import('../locales/ui-en.json').then(m=>m.default),
+  import('../locales/engine-en.json').then(m=>m.default),
+  import('../locales/pick-en.json').then(m=>m.default),
+  import('../locales/df2-en.json').then(m=>m.default),
+  import('../locales/upd-en.json').then(m=>m.default),
+  import('../locales/r3-en.json').then(m=>m.default),
+  import('../locales/pic-en.json').then(m=>m.default),
+  import('../locales/gui-en.json').then(m=>m.default),
+  import('../locales/sav-en.json').then(m=>m.default),
+  import('../locales/net-en.json').then(m=>m.default),
+  import('../locales/dmg-en.json').then(m=>m.default),
+  import('../locales/guic-en.json').then(m=>m.default),
+  import('../locales/fixa-en.json').then(m=>m.default),
+  import('../locales/gtui-en.json').then(m=>m.default),
+  import('../locales/files-en.json').then(m=>m.default),
  ]).then(([en,tune_en,tools_en,fix_en,gh_en,ui_en,engine_en,pick_en,df2_en,upd_en,r3_en,pic_en,gui_en,sav_en,net_en,dmg_en,guic_en,fixa_en,gtui_en,files_en])=>{
   const merged:Catalog={...en,...tune_en,...tools_en,...fix_en,...gh_en,...ui_en,...engine_en,...pick_en,...df2_en,...upd_en,...r3_en,...pic_en,...gui_en,...sav_en,...net_en,...dmg_en,...guic_en,...fixa_en,...gtui_en,...files_en};
   english=merged;
@@ -56,7 +55,7 @@ export const catalogLoaded=(value:Language)=>value==='en'||(!!english&&!!catalog
 export function loadCatalog(value:Language):Promise<void>{
  if(value==='en'||catalogLoaded(value))return Promise.resolve();
  let request=loading.get(value);
- if(!request){request=Promise.all([ensureEnglish(),loaders[value]().then(module=>{catalogs[value]=module.default;},()=>undefined)]).then(()=>undefined).finally(()=>{loading.delete(value);});loading.set(value,request);}  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+ if(!request){request=Promise.all([ensureEnglish(),loaders[value]().then(module=>{catalogs[value]=module.default;},()=>undefined)]).then(()=>undefined).finally(()=>{loading.delete(value);});loading.set(value,request);}
  return request;
 }
 let language:Language='en';

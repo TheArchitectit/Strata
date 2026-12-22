@@ -1,3 +1,0 @@
-# DevGate release checksums — generated 2026-12-21T03:53:07Z
-# Verify before use: python3 scripts/gen-checksums.py verify
-e9bfc1766a9e7ae94e70bde0df397c90a0b0eddb930a26e8eca7b25652bcf45f  scripts/run-openspec-gates.sh

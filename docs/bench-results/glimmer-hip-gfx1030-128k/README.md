@@ -145,6 +145,7 @@ The repeat with EOF exited cleanly.
 > presence penalties (`#87`). Treat these recorded logs as historical artifacts
 > from that revision; re-running HTTP replay against HEAD requires updated case
 > names and fresh baselines.
+
 The comparison uses the [recorded standalone results](https://github.com/aiordanescu/Strata/blob/9b4ec259ccde4948332b232ab3fdcf78bf96a1ea/docs/bench-results/muse-rdna2-128k/requests.jsonl)
 for runs 14 (2de24c9fc), 15 (09d29f5cb) and 16 (7b5740dfd). No new
 standalone measurement. The [streaming client](../../../engine/tests/muse_rdna2/client.py)

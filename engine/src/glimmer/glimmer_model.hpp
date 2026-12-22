@@ -6,7 +6,6 @@
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/types.hpp"
 
-#include "glimmer_config.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -303,10 +302,6 @@ public:
         const int n_in = static_cast<int>(ti->shape[0]);
         const int n_out = static_cast<int>(ti->shape[1]);
         const int gt = static_cast<int>(ti->type);
-        if (gt == 9) {
-            throw std::runtime_error("Unsupported GGML tensor type 9 (Q8_1) for " + name +
-                                     ": Q8_1 is the activation layout, not a weight type this engine reads");
-        }
         const bool supported_type = (gt == 0 || gt == 1 || gt == 2 || gt == 3 || gt == 6 || gt == 7 ||
                                      gt == 8 || gt == 10 || gt == 11 || gt == 12 || gt == 13 ||
                                      gt == 14 || gt == 16 || gt == 17 || gt == 18 || gt == 19 || gt == 20 ||

@@ -1,4 +1,3 @@
-//! guardrails-allow-file PREVENT-001: JSON.parse result is destructured with a fallback before use
 /** User bindings are separate from commands, so the dispatcher and labels agree. */
 import { useSyncExternalStore } from 'react';
 export interface Binding { key: string; mod: boolean; shift: boolean; alt: boolean; }

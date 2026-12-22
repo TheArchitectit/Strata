@@ -1,6 +1,3 @@
-#if defined(STRATA_HAVE_GLIMMER)
-namespace strata::glimmer { int run_cli(int, char**); }
-#endif
 #include "../prefill/terminal.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -243,9 +240,6 @@ using DraftReady = DraftControl::Readiness;
 #endif
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
-#endif
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-#include "strata/museglimmer/engine.hpp"
 #endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -4190,24 +4184,6 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-    // the engine's own tool flags run before this program's argument parser sees them (`strata --export-tokenizer`), the
-    // same way the family dispatch below hands the model flags over
-    if (std::any_of(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--export-tokenizer") == 0; }))
-        return strata::museglimmer::run(argc, argv);
-#endif
-#if defined(STRATA_HAVE_GLIMMER)
-    // --glimmer runs this family on the second implementation inside the same binary: one program, two
-    // engines, chosen by a flag while the namespace and port work retires the duplicate.
-    if (std::any_of(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--glimmer") == 0; })) {
-        std::vector<char*> f;
-        f.push_back(argv[0]);
-        for (int i = 1; i < argc; ++i)
-            if (std::strcmp(argv[i], "--glimmer") != 0) f.push_back(argv[i]);
-        f.push_back(nullptr);
-        return strata::glimmer::run_cli((int) f.size() - 1, f.data());
-    }
-#endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
@@ -4253,17 +4229,15 @@ int main(int argc, char** argv) {
             // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
             // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
             // setup and `strata launch` take as "a model of this family can be downloaded and served".
-            std::string families = "qwen4exp";
-#if defined(STRATA_HAVE_QWEN35)
-            families += " qwen35moe";
+#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
+            std::printf("qwen4exp qwen35moe hy_v4_flash\n");
+#elif defined(STRATA_HY4_FLASH_RUNS)
+            std::printf("qwen4exp hy_v4_flash\n");
+#elif defined(STRATA_HAVE_QWEN35)
+            std::printf("qwen4exp qwen35moe\n");
+#else
+            std::printf("qwen4exp\n");
 #endif
-#if defined(STRATA_HY4_FLASH_RUNS)
-            families += " hy_v4_flash";
-#endif
-#if defined(STRATA_MUSE_GLIMMER_RUNS)
-            families += " muse-glimmer";
-#endif
-            std::printf("%s\n", families.c_str());
             return 0;
         }
         // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);
@@ -4450,17 +4424,6 @@ int main(int argc, char** argv) {
         }
 #if defined(STRATA_HAVE_QWEN35)
         if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
-#endif
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-        if (family == strata::ModelFamily::MuseGlimmer) return strata::museglimmer::run(argc, argv);
-#else
-        if (family == strata::ModelFamily::MuseGlimmer) {
-            std::fprintf(stderr, "strata: this engine build has no Muse Glimmer (GGUF) support. Muse Glimmer GGUF runs "
-                                 "in the NVIDIA (CUDA) and AMD (HIP) builds of Strata; the Metal, Intel (SYCL) and "
-                                 "CPU-only builds do not include it. Use a CUDA or HIP engine (a build with "
-                                 "-DSTRATA_BUILD_MUSE_GLIMMER=ON), or a model this engine runs.\n");
-            return 2;
-        }
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);

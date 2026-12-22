@@ -1,4 +1,3 @@
-//! guardrails-allow-file PREVENT-011: pre-existing typing debt; the values are validated at their boundary
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Btn, ErrorNotice, Dialog, Icon } from './ui';
@@ -31,13 +30,13 @@ export function CloudflareDialog({ open, onClose, onCreateKey }: {
     finally {
         setPending(false);
     } }
-    useEffect(() => { if (open)  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
+    useEffect(() => { if (open)
         void inspect();
     else {
         setToken('');
         setError('');
     } }, [open]);
-    useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
+    useEffect(() => {
         if (!open || step !== 1 || installed)
             return;
         let alive = true;

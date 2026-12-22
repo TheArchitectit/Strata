@@ -1,4 +1,3 @@
-//! guardrails-allow-file PREVENT-011: pre-existing typing debt; the values are validated at their boundary
 import type {NativeState} from './native';
 import type {Hardware,MonitorState,MonitorSample,GpuReading,ServeRequest} from './types';
 import {gpuId,gpuCapacity,hasReading} from './monitor-hardware';

@@ -1003,14 +1003,6 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 constexpr int32_t kPatchId = 200092;
                 constexpr int32_t kImgStartId = 200080;
                 constexpr int32_t kImgEndId = 200081;
-                const size_t placeholders = static_cast<size_t>(
-                    std::count(r.ids.begin(), r.ids.end(), kPatchId));
-                if (const char* image_error = image_placeholder_error(placeholders, r.images.size())) {
-                    std::printf("ERR %s (%zu placeholders, %zu images)\n", image_error,
-                                placeholders, r.images.size());
-                    std::fflush(stdout);
-                    continue;
-                }
                 text_hist.reserve(r.ids.size());
                 for (int32_t id : r.ids) {
                     if (id != kPatchId) text_hist.push_back(id);
@@ -1414,8 +1406,7 @@ void print_usage() {
 
 } // namespace
 
-namespace strata::glimmer {
-int run_cli(int argc, char** argv) {
+int main(int argc, char** argv) {
     try {
         std::string model_path;
         std::string draft_path;
@@ -1884,8 +1875,3 @@ int run_cli(int argc, char** argv) {
         return 1;
     }
 }
-}  // namespace strata::glimmer
-
-#ifndef STRATA_GLIMMER_LIB
-int main(int argc, char** argv) { return strata::glimmer::run_cli(argc, argv); }
-#endif

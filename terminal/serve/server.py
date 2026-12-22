@@ -378,10 +378,9 @@ from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import nemochonk_kind  # noqa: E402
 from serve import nemochonk_dialect  # noqa: E402
+from serve import nemochonk_images  # noqa: E402
 from serve import muse_kind  # noqa: E402
 from serve import muse_dialect  # noqa: E402
-from serve import muse_vision  # noqa: E402
-from serve import nemochonk_images  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
@@ -409,6 +408,7 @@ from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve import muse_vision
 from serve import images as images_api  # noqa: E402
 
 
@@ -993,7 +993,6 @@ class StrataEngine:
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
         self.muse_engine = muse or muse_kind.is_muse_exe(exe)   # Muse Glimmer 30B (serve/muse_kind.py): the arch or program name says it
-        self.muse_file_img = muse_kind.uses_muse_reader_cfg(exe, args)  # normal Muse takes img=; Glimmer takes image= keys
         self._shape_muse = muse                               # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -2484,8 +2483,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        has_muse_images = bool(getattr(self, "muse_engine", False)
-                               and ((sampling or {}).get("strata_hy4_images") or (sampling or {}).get("strata_muse_img")))
+        has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -2591,8 +2589,7 @@ class StrataEngine:
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
-                    head = (f"GEN {left}{leg_keys()}{pf} img={embeddings}" if (sampling or {}).get("strata_muse_img")
-                            else f"GENI {left}{leg_keys()}{pf} {embeddings}") if embeddings else f"GEN {left}{leg_keys()}{pf}"
+                    head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -3188,14 +3185,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        keys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False),
-                                  inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False),
-                                  nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False),
-                                  split=getattr(self, 'split_engine', False))
-        head = (f"GEN {int(max_new)}{keys} img={embeddings}"
-                if embeddings and (sampling or {}).get("strata_muse_img") else
-                f"GENI {int(max_new)}{keys} {embeddings}") if embeddings else \
-            f"GEN {int(max_new)}{keys}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4212,7 +4203,6 @@ class Vision:
 
 
 class MuseVision(Vision):
-    """The Muse Glimmer picture reader: inline base64 stills only, packed RGB rows for the SVE1 projector."""
     load = staticmethod(muse_vision.inline)
     normalize = staticmethod(muse_vision.rgb)
 
@@ -5669,10 +5659,8 @@ class Service:
         return room
 
     def has_vision(self) -> bool:
-        """Whether this server can read images: either a separate vision encoder (Flash-Next),
-        an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`,
-        or the Muse Glimmer engine started with its `--mmproj` picture encoder (its `img=` GEN key needs it: without
-        one the engine answers `ERR img= needs --mmproj on the engine`)."""
+        """Whether this server can read images: either a separate vision encoder (Flash-Next)
+        or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
         if self.vision is not None:
             # A Strata engine started without --vision refuses every picture ("this engine was started without
             # --vision"): a start rule can take the switch out after the reader was made from the config's "vision"
@@ -5685,14 +5673,7 @@ class Service:
                 if not any(flag in spawn[1] for flag in flags):
                     return False
             return True
-        if self.muse:
-            # the engine says images=1 when its picture encoder is up (strata-glimmer and strata-muse alike);
-            # the start line's --mmproj is the other half of the answer while it is still loading
-            if (getattr(self.engine, "info", None) or {}).get("images") == 1:
-                return True
-            args = (getattr(self.engine, "spawn", None) or (None, []))[1]
-            return any(a == "--mmproj" or str(a).startswith("--mmproj=") for a in args or [])
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -6871,9 +6852,7 @@ class Service:
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         extra_img_tokens = 0
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)
-                       or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision)
-                           and not getattr(self.engine, "muse_file_img", False))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer's own image= protocol (strata-glimmer): in-process engine reads pictures directly (INFO images=1)
+        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else muse_kind if getattr(self, "muse", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
@@ -6927,15 +6906,9 @@ class Service:
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
-            if self.vision is None and not self.muse:
+            if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
-            if self.muse and len(images) > 1:
-                # One picture per request: the engine reads it at the head of the sequence (docs/MUSE_GLIMMER.md), so
-                # a second one has no place to go.  Refused before anything is downloaded.
-                raise ValueError(f"the Muse Glimmer engine reads one picture per request; this request has "
-                                 f"{len(images)} pictures (the conversation's history included): send them in "
-                                 f"separate requests")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
             def fetch(src):
@@ -6944,32 +6917,11 @@ class Service:
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
-            if self.muse and not isinstance(self.vision, MuseVision):
-                # Muse Glimmer reads the picture as the head of the sequence: the engine takes the file path on
-                # its GEN line (img=) and projects it before the prompt tokens.  One picture per request (refused
-                # above when there are more): written like the in-process engines' picture files (hy4_kind.
-                # write_images: normalized to a format the engine decodes, a unique name per request so a cancelled
-                # request's drop_embeddings() never unlinks a follow-up's copy), deleted after the run as the
-                # combined embeddings file is.
-                [path] = hy4_kind.write_images(images, Vision.load, Vision.normalize, cancel,
-                                               Path(tempfile.gettempdir()) / "muse-vision")
-                self.embeddings.path = path   # the GEN line's img= key for the Muse engine
-                self.embeddings.muse_img = True   # run() turns this into the GEN head's img= (never GENI)
-                # the picture is the head of the sequence: its projected rows + the two boundary tokens are
-                # positions on top of the prompt ids (the engine refuses a request that needs more than the
-                # context; this count keeps max_tokens honest before it is sent)
-                extra_img_tokens = muse_kind.extra_prompt_tokens([path], patch_count=0,
-                                                                 info=getattr(self.engine, "info", None))
-                images = []
-                gguf_images = True
-        if images:
             if isinstance(self.vision, Hy4FlashPictures):
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True
         if images and isinstance(self.vision, MuseVision):
-            # the serve-side projector (SVE1 rows via GENI): each template patch marker is wrapped
-            # START ... END and the shared pass below expands it to one patch per projected row
             ids = muse_vision.markers(ids, len(images))
             pad, start = muse_vision.PATCH, muse_vision.START
         elif images:
@@ -7507,12 +7459,8 @@ class Service:
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
-        muse_img, self.embeddings.muse_img = getattr(self.embeddings, "muse_img", False), False
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
-        if emb and muse_img:
-            # the Muse img= path: the GEN head sends the picture file itself (img=<file>), never a GENI rows file
-            sampling = {**(sampling or {}), "strata_muse_img": True}
         hy4_images = getattr(self.embeddings, "hy4", None)                 # Hy4-Flash: the picture files of this request (kept until drop_embeddings)
         if hy4_images:
             sampling = {**(sampling or {}), "strata_hy4_images": list(hy4_images)}
@@ -7783,8 +7731,10 @@ class Service:
                                     if any((ev.kind == "tool_call" and getattr(getattr(ev, "call", None), "name", None) in declared)
                                            or (ev.kind == "tool_start" and not self.muse) for ev in evs):
                                         force = None
-                                    elif ((getattr(parser, "force_open", parser.clean) if self.muse else parser.clean) and (parser.state == "content" or self.muse)
-                                          and not detok.pending()):
+                                    elif ((getattr(parser, "force_open", parser.clean) if self.muse else parser.clean)
+                                          and (parser.state == "content" or self.muse)
+                                          and not detok.pending()
+                                          and (self.muse or not getattr(parser, "reasoning_now", False))):  # NemoChonk: its thinking is a dialect channel, not parser state: the forced call waits for its [/THINK]
                                         opens = True
                                         break
                         except EngineNonFinite:
@@ -8326,8 +8276,8 @@ class Service:
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
-    """One compact line per request while diagnosing blank/empty turns. Set STRATA_DEBUG=1 to enable."""  # guardrails-allow PREVENT-022: reviewed match, not a defect (see PR review)
-    if not os.environ.get("STRATA_DEBUG"):  # guardrails-allow PREVENT-022: reviewed pattern match, see PR
+    """One compact line per request while diagnosing blank/empty turns. Set STRATA_DEBUG=1 to enable."""
+    if not os.environ.get("STRATA_DEBUG"):
         return
     last = messages[-1] if messages else {}
     body = last.get("content")
@@ -10987,7 +10937,8 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     elif muse_kind.is_muse_model_path(model_val):
         if cfg.get("arch") != muse_kind.ARCH:
             cfg["arch"] = muse_kind.ARCH
-        # the unified strata binary runs Muse Glimmer in-process; no separate component to resolve
+        if generic_exe:
+            cfg["exe"] = muse_kind.REFERENCE
     elif ("inkling" in base and (base.endswith(".strata") or base.endswith(".gguf"))) or "--dspark" in args:
         if cfg.get("arch") != inkling_kind.ARCH:
             cfg["arch"] = inkling_kind.ARCH
@@ -11071,7 +11022,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         if is_nemo and home.name.lower() != "tokenizer":
             search_dirs.append(home / "tokenizer")                  # the pack's folder: tokenizer.json (Hugging Face) + chat_template.jinja
         search_dirs.append(home)
-    for d in (tpath, tpath.parent):
+    for d in (tpath, tpath.parent) + ((tpath.parent / "tokenizer",) if is_nemo else ()):       # NemoChonk: serve's own folder (tokenizer-serve) beside the downloaded tokenizer/ (an own pack folder elsewhere, --model-path)
         if d not in search_dirs:
             search_dirs.append(d)
     bundled = Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja"      # the template of the pack, for a folder that has the tokenizer but not the template
@@ -11376,6 +11327,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         _ensure_shape_tokenizer(cfg, tpath)
+    if a.engine == "strata" and not (tpath / "vocab.json").exists() and str(cfg.get("arch") or "").lower() == "nemochonk":
+        from strata_control import nemochonk_family
+        alt = nemochonk_family.serve_tokenizer_dir(tpath, data_dir=Path(a.config).parent if a.config else None)
+        if alt != tpath and _ensure_shape_tokenizer(cfg, alt) and (alt / "vocab.json").exists():
+            tpath = alt
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
@@ -11461,9 +11417,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:
-                reader_class = MuseVision if muse_kind.uses_muse_reader_cfg(cfg.get("exe"), cfg.get("args", ())) else Vision
+                reader_class = MuseVision if muse_kind.uses_muse_reader(cfg.get("exe")) else Vision
                 vision = reader_class(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                                      env=vision_env(cfg, env), lazy=lazy)
+                                env=vision_env(cfg, env), lazy=lazy)
             except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
                 cfg = text_only_after_reader_failure(cfg, e)
                 vision = None

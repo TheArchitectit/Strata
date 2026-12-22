@@ -1,7 +1,6 @@
 #pragma once
 // engine/src/glimmer/glimmer_vision.hpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
-// Supports F32, F16, BF16, Q8_0, and Q4_1 tensor layouts directly (0 bytes GPU VRAM overhead).
-// F16 tensors always compute on the host path; the CUDA device GEMM takes BF16 weights only.
+// Supports F32, BF16, Q8_0, and Q4_1 tensor layouts directly (0 bytes GPU VRAM overhead).
 
 #include <cstdint>
 #include <memory>
@@ -18,31 +17,25 @@ struct VisionImageResult {
     std::vector<float> emb; // [n_tokens, proj_dim] row-major
 };
 
-/// A BF16 weight matrix [n_in, n_out] by float activations [T, n_in] into float rows [T, n_out], on whatever
-/// device GEMM the embedding engine already carries. Set before encode; unset means the CPU path.
-using VisionGemm = void (*)(const void* w_bf16, int n_in, int n_out, const float* x, int T, float* y);
-
 class GlimmerVision {
 public:
     GlimmerVision();
     ~GlimmerVision();
 
     bool load(const std::string& mmproj_gguf, std::string& err);
-    void set_gemm(VisionGemm fn);
     bool loaded() const { return loaded_; }
     int proj_dim() const { return proj_dim_; }
     int image_size() const { return image_size_; }
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
 
-    // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings (WebP is not decoded).
+    // Encode a PNG/JPEG/BMP/WebP image file into [n_tokens, proj_dim] float32 embeddings.
     bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool loaded_ = false;
-    VisionGemm gemm_ = nullptr;
     int proj_dim_ = 0;
     int image_size_ = 896;
     int patch_size_ = 14;

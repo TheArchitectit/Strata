@@ -1,10 +1,6 @@
 // engine/src/glimmer/glimmer_vision.cpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
 
 #include "glimmer_vision.hpp"
-#if defined(STRATA_VISION_CUDA)
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
-#endif
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -15,11 +11,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -28,8 +22,6 @@
 #endif
 
 namespace strata::glimmer {
-VisionGemm g_device_gemm = nullptr;   // set by the embedding engine: its own BF16 GEMM, no cuBLAS in this process
-void GlimmerVision::set_gemm(VisionGemm fn) { g_device_gemm = fn; }
 
 namespace {
 
@@ -234,196 +226,7 @@ struct LayerWeights {
     RawTensor ffn_up_w, ffn_up_b, ffn_down_w, ffn_down_b;
 };
 
-#if defined(STRATA_VISION_CUDA)
-// The projector's matrix products run on the card when the build carries CUDA: the BF16 weights upload
-// once (half the f32 footprint) and a tiled kernel does the product against the float activations; the
-// host adds the bias.  F16 tensors are rare and always take the host path.  Everything else in the
-// encoder stays on the host; a GPU failure falls back to the CPU path rather than failing the request.
-namespace gpu {
-// The encoder's device staging buffers live for the process lifetime and are shared by every call, so
-// one projector product or attention pass runs on the card at a time even if two encodes ever overlap.
-std::mutex proj_mu;
-// y[t][o] = sum_k x[t][k] * bf16_w[o][k], 32x32 output tiles with the K slices staged in shared.
-__global__ void bf16_gemm_tiled(const __nv_bfloat16* W, const float* x, float* y, int K, int N, int T) {
-    constexpr int TO = 32, TT = 32, TK = 32;
-    __shared__ float sw[TO][TK];
-    __shared__ float sx[TT][TK];
-    const int o0 = blockIdx.y * TO, t0 = blockIdx.x * TT;
-    const int r = threadIdx.x >> 5, l = threadIdx.x & 31;   // 8 warps: o-slice r/ r+8/... , lane over 32 o or t
-    float acc[4] = {0, 0, 0, 0};                            // 4 outputs per thread: o = r + 8*i, t pair
-    const int my_t = t0 + r + 24 * (l >> 3);                // unused shape guard below
-    (void) my_t;
-    for (int k0 = 0; k0 < K; k0 += TK) {
-        for (int i = threadIdx.x; i < TO * TK; i += blockDim.x) {
-            const int o = i / TK, kk = i % TK;
-            sw[o][kk] = (o0 + o < N && k0 + kk < K) ? __bfloat162float(W[(size_t) (o0 + o) * K + k0 + kk]) : 0.f;
-        }
-        for (int i = threadIdx.x; i < TT * TK; i += blockDim.x) {
-            const int t = i / TK, kk = i % TK;
-            sx[t][kk] = (t0 + t < T && k0 + kk < K) ? x[(size_t) (t0 + t) * K + k0 + kk] : 0.f;
-        }
-        __syncthreads();
-        for (int oi = 0; oi < 4; ++oi) {
-            const int o = r + 8 * oi;
-            for (int t = l; t < TT; t += 32) {   // each lane takes one t; replace with 2 accumulators below
-            }
-        }
-        // 8 o per warp, 32 t lanes: thread (r, l) computes o = r + 8*o and t = l
-        for (int oi = 0; oi < 4; ++oi) {
-            const int o = r + 8 * oi;
-            float a = 0.f;
-            for (int kk = 0; kk < TK; ++kk) a += sw[o][kk] * sx[l][kk];
-            acc[oi] += a;
-        }
-        __syncthreads();
-    }
-    for (int oi = 0; oi < 4; ++oi) {
-        const int o = o0 + r + 8 * oi, t = t0 + (threadIdx.x & 31);
-        if (o < N && t < T) y[(size_t) t * N + o] = acc[oi];
-    }
-}
-// One encoder layer's multi-head attention: an 8-lane group owns one (head, query) and the lanes split
-// the head slice, so a warp carries four queries.  K/V stream from global and stay in L1/L2 (a head's
-// slice is 1.5 MB, more than shared holds), and the three passes - row max, sum of exp, weighted V -
-// follow the CPU loop's order so the card's rows agree with the host reference to float rounding.
-__global__ void __launch_bounds__(256) attn_heads_kernel(const float* __restrict__ Q, const float* __restrict__ K,
-                                                         const float* __restrict__ V, float* __restrict__ O,
-                                                         int P, int H, int D, float scale) {
-    constexpr int LQ = 8, E = 16;   // lanes per query, values per lane (D <= 128)
-    const int lane = threadIdx.x & (LQ - 1);
-    const int t = blockIdx.x * ((int) blockDim.x / LQ) + (int) (threadIdx.x / LQ);
-    const bool active = t < P;   // padding groups keep computing so every lane joins the shuffles
-    const int tt = active ? t : 0;
-    const int d0 = blockIdx.y * D;
-    const float* qp = Q + (size_t) tt * H + d0;
-    float q[E], o[E];
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-        q[i] = (lane + LQ * i < D) ? qp[lane + LQ * i] : 0.f;
-        o[i] = 0.f;
-    }
-    auto dot = [&](const float* row) {   // score of (query, row): lane partials, butterfly sum, scale
-        float s = 0.f;
-#pragma unroll
-        for (int i = 0; i < E; ++i)
-            if (lane + LQ * i < D) s += q[i] * row[lane + LQ * i];
-#pragma unroll
-        for (int off = LQ / 2; off; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off, LQ);
-        return s * scale;
-    };
-    float mx = -1e30f;
-    for (int s = 0; s < P; ++s) { const float d = dot(K + (size_t) s * H + d0); if (d > mx) mx = d; }
-    float sum = 0.f;
-    for (int s = 0; s < P; ++s) sum += expf(dot(K + (size_t) s * H + d0) - mx);
-    const float inv = (sum > 0.f) ? (1.0f / sum) : 0.0f;
-    for (int s = 0; s < P; ++s) {
-        const float w = expf(dot(K + (size_t) s * H + d0) - mx) * inv;
-        const float* row = V + (size_t) s * H + d0;
-#pragma unroll
-        for (int i = 0; i < E; ++i)
-            if (lane + LQ * i < D) o[i] += w * row[lane + LQ * i];
-    }
-    if (active) {
-        float* op = O + (size_t) tt * H + d0;
-#pragma unroll
-        for (int i = 0; i < E; ++i)
-            if (lane + LQ * i < D) op[lane + LQ * i] = o[i];
-    }
-}
-bool use_gpu() {   // MUSE_VISION_CPU=1 keeps every projector product and the attention loop on the host
-    static const bool on = [] { const char* e = std::getenv("MUSE_VISION_CPU"); return !(e && *e && *e != '0'); }();
-    return on;
-}
-// Runs one layer's attention on the card.  Staging is kept and grown like the projector's, and any
-// device failure returns false so the caller falls back to the host loop with attn_out still writable.
-bool attention_heads(const float* q, const float* k, const float* v, float* out,
-                     int P, int H, int D, int n_head, float scale) {
-    if (P <= 0 || H <= 0 || D <= 0 || D > 8 * 16 || n_head <= 0 || n_head * D != H) return false;
-    std::lock_guard<std::mutex> lock(proj_mu);
-    static float *qd = nullptr, *kd = nullptr, *vd = nullptr, *od = nullptr;
-    static size_t qcap = 0, kcap = 0, vcap = 0, ocap = 0;
-    const size_t n = (size_t) P * H;
-    auto grow = [](float*& p, size_t& cap, size_t need) -> bool {
-        if (need <= cap) return true;
-        if (p) cudaFree(p);
-        p = nullptr; cap = 0;
-        if (cudaMalloc(&p, need * sizeof(float)) != cudaSuccess) return false;
-        cap = need;
-        return true;
-    };
-    if (!grow(qd, qcap, n) || !grow(kd, kcap, n) || !grow(vd, vcap, n) || !grow(od, ocap, n)) return false;
-    if (cudaMemcpy(qd, (const void*) q, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(kd, (const void*) k, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(vd, (const void*) v, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
-    constexpr int LQ = 8, threads = 256, per_block = threads / LQ;
-    attn_heads_kernel<<<dim3((P + per_block - 1) / per_block, n_head), threads>>>(qd, kd, vd, od, P, H, D, scale);
-    return cudaMemcpy(out, od, n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
-}
-}  // namespace gpu
-#endif
-
-
-
-// x_staged is a caller promise that x still holds the bytes the previous product staged on the card:
-// true only for a linear_batch run back to back on the same untouched host buffer (q/k/v share one norm).
-void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads,
-                  bool x_staged = false) {
-    (void) x_staged;
-#if defined(STRATA_VISION_CUDA)
-    static const bool use_gpu = gpu::use_gpu();
-    if (use_gpu && w.type == 30 && w.row_bytes == (size_t) 2 * w.n_in && T > 0) {
-        // Weights upload once and stay.  x/y staging buffers persist and grow to the largest product seen,
-        // so no call pays cudaMalloc/cudaFree; consecutive products on the same host buffer keep the
-        // activation on the card, and the blocking D2H copy that returns y is the only sync in the loop.
-        std::lock_guard<std::mutex> lock(gpu::proj_mu);
-        static std::unordered_map<const void*, __nv_bfloat16*> wcache;
-        static float* xd = nullptr;
-        static float* yd = nullptr;
-        static size_t xcap = 0, ycap = 0;        // capacity in floats
-        static const float* staged_x = nullptr;  // host buffer whose bytes xd currently holds
-        static size_t staged_n = 0;
-        auto wit = wcache.find(w.data);
-        bool ok = wit != wcache.end();
-        if (!ok) {
-            __nv_bfloat16* d = nullptr;
-            const size_t wn = (size_t) w.n_in * w.n_out;
-            ok = cudaMalloc(&d, wn * 2) == cudaSuccess &&
-                 cudaMemcpy(d, w.data, wn * 2, cudaMemcpyHostToDevice) == cudaSuccess;
-            if (ok) wit = wcache.emplace(w.data, d).first;
-            else if (d) cudaFree(d);
-        }
-        const size_t xn = (size_t) T * w.n_in, yn = (size_t) T * w.n_out;
-        if (ok && xn > xcap) {
-            if (xd) cudaFree(xd);
-            xd = nullptr; xcap = 0; staged_x = nullptr; staged_n = 0;
-            ok = cudaMalloc(&xd, xn * 4) == cudaSuccess;
-            if (ok) xcap = xn;
-        }
-        if (ok && yn > ycap) {
-            if (yd) cudaFree(yd);
-            yd = nullptr; ycap = 0;
-            ok = cudaMalloc(&yd, yn * 4) == cudaSuccess;
-            if (ok) ycap = yn;
-        }
-        if (ok && !(x_staged && x == staged_x && xn == staged_n)) {
-            ok = cudaMemcpy(xd, (const void*) x, xn * 4, cudaMemcpyHostToDevice) == cudaSuccess;
-            if (ok) { staged_x = x; staged_n = xn; }
-            else { staged_x = nullptr; staged_n = 0; }
-        }
-        if (ok) {
-            gpu::bf16_gemm_tiled<<<dim3((T + 31) / 32, (w.n_out + 31) / 32), 256>>>(wit->second, xd, yd, w.n_in, w.n_out, T);
-            ok = cudaMemcpy(y, yd, yn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-        }
-        if (ok) {
-            if (bias)
-                for (int t = 0; t < T; ++t)
-                    for (int o = 0; o < w.n_out; ++o) y[(size_t) t * w.n_out + o] += bias[o];
-            return;
-        }
-        // A device failure drops to the CPU path with y still unwritten rather than half-answering.
-    }
-    // f16 weights have no device path: they fall through to the CPU loop below.
-#endif
+void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads) {
     const int N = w.n_out;
     const int K = w.n_in;
     if (T <= 0 || N <= 0) return;
@@ -1037,9 +840,8 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
                          Impl::as_f32(lw.ln1_b, "ln1_b"),
                          norm.data(), n_patches, H, impl_->eps);
         linear_batch(lw.q_w, Impl::as_f32(lw.q_b, "q_b"), norm.data(), q.data(), n_patches, n_threads);
-        // k and v read the same norm the q product just staged on the card: no second upload.
-        linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads, true);
-        linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads, true);
+        linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads);
+        linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads);
 
         // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
         const int half_d = head_dim >> 1;
@@ -1070,55 +872,46 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         apply_rope_2d(q.data());
         apply_rope_2d(k.data());
 
-        // Multi-head bidirectional self-attention: the card runs it in a CUDA build; MUSE_VISION_CPU=1
-        // or a device failure runs the same loop on the host.
-        bool attn_done = false;
-#if defined(STRATA_VISION_CUDA)
-        if (gpu::use_gpu())
-            attn_done = gpu::attention_heads(q.data(), k.data(), v.data(), attn_out.data(),
-                                             n_patches, H, head_dim, n_head, attn_scale);
-#endif
-        if (!attn_done) {
-            std::vector<std::thread> pool;
-            const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
-            for (int th = 0; th < n_threads; ++th) {
-                const int h0 = th * heads_per;
-                const int h1 = std::min(n_head, h0 + heads_per);
-                if (h0 >= h1) break;
-                pool.emplace_back([&, h0, h1]() {
-                    std::vector<float> scores(static_cast<size_t>(n_patches));
-                    for (int hd = h0; hd < h1; ++hd) {
-                        const int d0 = hd * head_dim;
-                        for (int t = 0; t < n_patches; ++t) {
-                            const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
-                            float mx = -1e30f;
-                            for (int s = 0; s < n_patches; ++s) {
-                                const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
-                                float dot = 0.0f;
-                                for (int d = 0; d < head_dim; ++d) dot += qt[d] * ks[d];
-                                dot *= attn_scale;
-                                scores[s] = dot;
-                                if (dot > mx) mx = dot;
-                            }
-                            float sum = 0.0f;
-                            for (int s = 0; s < n_patches; ++s) {
-                                scores[s] = std::exp(scores[s] - mx);
-                                sum += scores[s];
-                            }
-                            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                            float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
-                            for (int d = 0; d < head_dim; ++d) ot[d] = 0.0f;
-                            for (int s = 0; s < n_patches; ++s) {
-                                const float w = scores[s] * inv;
-                                const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
-                                for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
-                            }
+        // Multi-head bidirectional self-attention
+        std::vector<std::thread> pool;
+        const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
+        for (int th = 0; th < n_threads; ++th) {
+            const int h0 = th * heads_per;
+            const int h1 = std::min(n_head, h0 + heads_per);
+            if (h0 >= h1) break;
+            pool.emplace_back([&, h0, h1]() {
+                std::vector<float> scores(static_cast<size_t>(n_patches));
+                for (int hd = h0; hd < h1; ++hd) {
+                    const int d0 = hd * head_dim;
+                    for (int t = 0; t < n_patches; ++t) {
+                        const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
+                        float mx = -1e30f;
+                        for (int s = 0; s < n_patches; ++s) {
+                            const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
+                            float dot = 0.0f;
+                            for (int d = 0; d < head_dim; ++d) dot += qt[d] * ks[d];
+                            dot *= attn_scale;
+                            scores[s] = dot;
+                            if (dot > mx) mx = dot;
+                        }
+                        float sum = 0.0f;
+                        for (int s = 0; s < n_patches; ++s) {
+                            scores[s] = std::exp(scores[s] - mx);
+                            sum += scores[s];
+                        }
+                        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                        float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
+                        for (int d = 0; d < head_dim; ++d) ot[d] = 0.0f;
+                        for (int s = 0; s < n_patches; ++s) {
+                            const float w = scores[s] * inv;
+                            const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
+                            for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
                         }
                     }
-                });
-            }
-            for (auto& th : pool) th.join();
+                }
+            });
         }
+        for (auto& th : pool) th.join();
 
         linear_batch(lw.out_w, Impl::as_f32(lw.out_b, "out_b"), attn_out.data(), branch.data(), n_patches, n_threads);
         for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];

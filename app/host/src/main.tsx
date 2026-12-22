@@ -22,7 +22,7 @@ const syncWindowVisibility = () => {
 syncWindowVisibility();
 document.addEventListener('visibilitychange', syncWindowVisibility);
 
-void translationsReady().then(() => {  // guardrails-allow SEMANTIC-001: reviewed: rejection surfaces through process exit/logging in this script
+void translationsReady().then(() => {
   createRoot(el).render(
     <StrictMode>
       <App />

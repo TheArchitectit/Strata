@@ -1,16 +1,5 @@
 // c++ -std=c++17 -O2 engine/tests/muse_prefix.cpp -o /tmp/muse-prefix && /tmp/muse-prefix
-// Two forks of this API are live: museglimmer/muse_prefix.hpp (the serve-path reference this test pins
-// by default) and glimmer/hip/muse_prefix.hpp (what the HIP engine calls). The CMake targets select one
-// each; a standalone build exercises the default.
-// This test uses assert for checks and side effects in both header variants.
-// Keep assertions active even in Release and standalone builds.
-#undef NDEBUG
-
-#ifdef MUSE_PREFIX_HEADER
-#include MUSE_PREFIX_HEADER
-#else
-#include "../src/museglimmer/muse_prefix.hpp"
-#endif
+#include "../src/glimmer/hip/muse_prefix.hpp"
 
 #include <cassert>
 #include <iostream>

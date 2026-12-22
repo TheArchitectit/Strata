@@ -88,7 +88,7 @@ export function useSurfaceFocus(
   }, [open, ref]);
 
   // Focus once the surface is genuinely visible, not merely mounted.
-  useEffect(() => {  // guardrails-allow SEMANTIC-005: reviewed: intentionally curated dependency array in this upstream effect
+  useEffect(() => {
     if (!open) return undefined;
     let frame = 0;
     let tries = 0;
