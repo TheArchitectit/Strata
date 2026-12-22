@@ -57,7 +57,7 @@ target_link_libraries(strata_glimmer PUBLIC
 set(_strata_muse_cpu_ffn_active OFF)
 if(STRATA_ENABLE_HIP)
   target_link_libraries(strata_glimmer PUBLIC strata_hip_runtime)
-  target_compile_definitions(strata_glimmer PUBLIC STRATA_GLIMMER_HIP STRATA_USE_HIP)
+  target_compile_definitions(strata_glimmer PUBLIC STRATA_USE_HIP=1)
   option(STRATA_MUSE_CPU_FFN "Enable AVX2/FMA/F16C/OpenMP Muse decode on Linux x86-64" OFF)
   if(STRATA_MUSE_CPU_FFN)
     include(CheckCXXCompilerFlag)
