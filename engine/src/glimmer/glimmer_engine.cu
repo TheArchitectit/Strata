@@ -2,6 +2,7 @@
 
 #include "glimmer_engine.hpp"
 #include "glimmer_model.hpp"
+#include "glimmer_plan.hpp"
 #include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_kernels.cuh"
@@ -794,11 +795,15 @@ struct GlimmerEngine::Impl {
          int image_cache_disk_mib, int image_cache_disk_days, int split_override, int batch_n = 1)
         : max_batch(std::max(1, std::min(64, batch_n))),
           max_ctx(std::max(64, max_context)), kv_mode(kv),
-          elastic(use_elastic && std::max(1, std::min(64, batch_n)) == 1),
+          elastic(use_elastic),
           use_kv_split(std::getenv("GLIMMER_KV_SPLIT") == nullptr ||
                        std::atoi(std::getenv("GLIMMER_KV_SPLIT")) != 0),
           kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
           mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
+        const PlanCheck batch_chk = validate_batch_policy(batch_n, static_cast<int>(kv), use_elastic);
+        if (!batch_chk) {
+            throw std::invalid_argument(batch_chk.reason);
+        }
         if (image_cache_mib > 0) {
             image_cache.budget = static_cast<size_t>(image_cache_mib) * 1024ULL * 1024ULL;
         }
@@ -3378,14 +3383,11 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     if (T <= 0 || !token_ids) return;
     if (pos0 < 0) throw std::invalid_argument("prefill_tokens pos0 must be >= 0");
     if (pos0 > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0 > impl_->kv_valid_end) {
-            throw std::runtime_error("prefill_tokens pos0 gap exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && pos0 < impl_->target_swa_oldest) {
-            throw std::runtime_error("prefill_tokens pos0 precedes oldest live SWA KV position");
+        const PlanCheck swa_chk = validate_swa_resume(
+            impl_->target_swa_ring_cap, impl_->target_sw_win, impl_->target_swa_oldest,
+            pos0, impl_->kv_valid_end, impl_->kv_corrupted);
+        if (!swa_chk) {
+            throw std::runtime_error(swa_chk.reason);
         }
     }
     const int64_t end_pos = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
@@ -3446,14 +3448,11 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     if (T <= 0 || !emb_f32) return;
     if (pos0 < 0) throw std::invalid_argument("ingest_embeddings pos0 must be >= 0");
     if (pos0 > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0 > impl_->kv_valid_end) {
-            throw std::runtime_error("ingest_embeddings pos0 gap exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && pos0 < impl_->target_swa_oldest) {
-            throw std::runtime_error("ingest_embeddings pos0 precedes oldest live SWA KV position");
+        const PlanCheck swa_chk = validate_swa_resume(
+            impl_->target_swa_ring_cap, impl_->target_sw_win, impl_->target_swa_oldest,
+            pos0, impl_->kv_valid_end, impl_->kv_corrupted);
+        if (!swa_chk) {
+            throw std::runtime_error(swa_chk.reason);
         }
     }
     const int64_t end_pos = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
@@ -3549,14 +3548,11 @@ std::vector<int32_t> GlimmerEngine::generate(
         Impl::validate_penalties(opts);
     }
     if (pos0_override > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0_override > impl_->kv_valid_end) {
-            throw std::runtime_error("Explicit pos0 exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && pos0_override < impl_->target_swa_oldest) {
-            throw std::runtime_error("Explicit pos0 precedes oldest live SWA KV position");
+        const PlanCheck swa_chk = validate_swa_resume(
+            impl_->target_swa_ring_cap, impl_->target_sw_win, impl_->target_swa_oldest,
+            pos0_override, impl_->kv_valid_end, impl_->kv_corrupted);
+        if (!swa_chk) {
+            throw std::runtime_error(swa_chk.reason);
         }
     }
     impl_->ensure_kv_mapped(static_cast<int>(std::min<int64_t>(impl_->max_ctx, inv_end_pos)));

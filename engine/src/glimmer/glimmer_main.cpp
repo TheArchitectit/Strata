@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --serve-stdio, and #10414 --serve runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
+#include "glimmer_plan.hpp"
 #include "glimmer_protocol.hpp"
 
 #include <algorithm>
@@ -418,6 +419,46 @@ bool parse_strict_csv_ids(const std::string& csv, std::vector<int32_t>& out, std
     return true;
 }
 
+std::string decode_wire_path(const std::string& raw) {
+    // Match hy4_kind.encode_path conventions: single-pass decode of %25 -> '%' and %20 -> ' '.
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size()) {
+            if (raw[i + 1] == '2' && raw[i + 2] == '5') {
+                out.push_back('%');
+                i += 2;
+                continue;
+            }
+            if (raw[i + 1] == '2' && raw[i + 2] == '0') {
+                out.push_back(' ');
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
+bool parse_gpu_list(const std::string& list, int& out_count) {
+    if (list.empty()) return false;
+    int count = 0;
+    std::size_t i = 0;
+    for (;;) {
+        const std::size_t comma = list.find(',', i);
+        const std::string part = list.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
+        int dev = -1;
+        if (part.empty() || !parse_strict_int(part, dev) || dev < 0) return false;
+        ++count;
+        if (comma == std::string::npos) break;
+        i = comma + 1;
+    }
+    if (count < 1) return false;
+    out_count = count;
+    return true;
+}
+
 bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
     std::vector<std::string> f;
     for (std::size_t i = 0; i < line.size();) {
@@ -485,7 +526,7 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
                 err = "invalid pos0";
                 return false;
             }
-        } else if (k == "image" && !v.empty()) r.images.push_back(v);
+        } else if (k == "image" && !v.empty()) r.images.push_back(decode_wire_path(v));
         else if (k == "seed") {
             if (!parse_strict_u64(v, r.smp.seed)) { err = "invalid seed"; return false; }
         }
@@ -668,6 +709,17 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             }
             if (bslots[slot].active) {
                 std::printf("ERR BGEN: no such free slot (--batch %d)\n", n_slots);
+                std::fflush(stdout);
+                if (n_active > 0) window();
+                continue;
+            }
+            constexpr int32_t kPatchId = 200092;
+            std::size_t b_placeholders = 0;
+            for (int32_t id : r.ids) {
+                if (id == kPatchId) ++b_placeholders;
+            }
+            if (const char* ph_err = image_placeholder_error(b_placeholders, r.images.size())) {
+                std::printf("ERR %s\n", ph_err);
                 std::fflush(stdout);
                 if (n_active > 0) window();
                 continue;
@@ -943,6 +995,33 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             continue;
         }
 
+        // Validate image placeholders and framing tokens before any KV write for every request.
+        constexpr int32_t kPatchId = 200092;
+        constexpr int32_t kImgStartId = 200080;
+        constexpr int32_t kImgEndId = 200081;
+        std::size_t placeholders = 0;
+        for (int32_t id : r.ids) {
+            if (id == kPatchId) ++placeholders;
+        }
+        if (const char* ph_err = image_placeholder_error(placeholders, r.images.size())) {
+            std::printf("ERR %s\n", ph_err);
+            std::fflush(stdout);
+            continue;
+        }
+        if (!r.images.empty()) {
+            if (!engine.has_mmproj()) {
+                std::printf("ERR no_mmproj\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (kImgStartId < 0 || kImgStartId >= cfg.vocab_size ||
+                kImgEndId < 0 || kImgEndId >= cfg.vocab_size) {
+                std::printf("ERR image framing token outside vocabulary\n");
+                std::fflush(stdout);
+                continue;
+            }
+        }
+
         in->clear_stop_before(line_seq);
         bool cancelled = false;
         long long produced = 0;
@@ -993,16 +1072,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         } img_inv_guard{engine};
         try {
             if (!r.images.empty()) {
-                if (!engine.has_mmproj()) {
-                    std::printf("ERR no_mmproj\n");
-                    std::fflush(stdout);
-                    continue;
-                }
                 // Muse chat_template.jinja emits <|patch|> (200092) for each image part.
                 // Replace each <|patch|> with <|image_start|> (200080) + projected embeddings + <|image_end|> (200081).
-                constexpr int32_t kPatchId = 200092;
-                constexpr int32_t kImgStartId = 200080;
-                constexpr int32_t kImgEndId = 200081;
                 text_hist.reserve(r.ids.size());
                 for (int32_t id : r.ids) {
                     if (id != kPatchId) text_hist.push_back(id);
@@ -1394,7 +1465,7 @@ bool get_json_bool(const std::string& json, const std::string& key, bool def) {
 
 void print_usage() {
     std::cerr << "Usage:\n"
-              << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
+              << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--gpu LIST] [--capacity N]\n"
               << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N] [--batch N]\n"
               << "                 [--split-layer N] [--mmproj PATH] [--mmproj-ram 0|1]\n"
 #ifdef STRATA_GLIMMER_HIP
@@ -1406,7 +1477,8 @@ void print_usage() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+namespace strata::glimmer {
+int run_cli(int argc, char** argv) {
     try {
         std::string model_path;
         std::string draft_path;
@@ -1439,7 +1511,8 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--export-tokenizer" && i + 2 < argc) return export_tokenizer(argv[i + 1], argv[i + 2]);
-            else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+            else if (a == "--glimmer") {}
+            else if ((a == "--model" || a == "--native") && i + 1 < argc) model_path = argv[++i];
             else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
 #ifdef STRATA_GLIMMER_HIP
             else if (a == "--tier-hot" && i + 1 < argc) hip.hot_layers = std::stoi(argv[++i]);
@@ -1448,9 +1521,23 @@ int main(int argc, char** argv) {
             else if (a == "--draft-tokens" && i + 1 < argc) hip.draft_tokens = std::stoi(argv[++i]);
 #endif
             else if (a == "--gpus" && i + 1 < argc) gpus = std::stoi(argv[++i]);
+            else if (a == "--gpu" && i + 1 < argc) {
+                if (!parse_gpu_list(argv[++i], gpus)) {
+                    std::cerr << "Invalid --gpu list: " << argv[i] << " (expected comma-separated device indices)\n";
+                    return 2;
+                }
+            }
+            else if (a.rfind("--gpu=", 0) == 0) {
+                const std::string gl = a.substr(6);
+                if (!parse_gpu_list(gl, gpus)) {
+                    std::cerr << "Invalid --gpu list: " << gl << " (expected comma-separated device indices)\n";
+                    return 2;
+                }
+            }
             else if ((a == "--capacity" || a == "--max-context") && i + 1 < argc) capacity = std::stoi(argv[++i]);
             else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
             else if (a == "--kv" && i + 1 < argc) kv_arg = argv[++i];
+            else if (a.rfind("--kv=", 0) == 0) kv_arg = a.substr(5);
             else if (a == "--elastic" && i + 1 < argc) {
                 std::string v = argv[++i];
                 elastic = (v == "1" || v == "on" || v == "true");
@@ -1503,8 +1590,10 @@ int main(int argc, char** argv) {
             std::cerr << "Unknown --kv value: " << kv_arg << " (expected fp16, f16, q8_0, q8, q5_0, q5, q4_0, or q4)\n";
             return 2;
         }
-        if (max_batch > 1 && kv_mode != KvMode::Fp16 && kv_mode != KvMode::Q8_0) {
-            std::cerr << "--batch > 1 requires --kv fp16 or --kv q8_0 (got --kv " << kv_arg << ")\n";
+        const PlanCheck batch_chk = validate_batch_policy(max_batch, static_cast<int>(kv_mode), elastic);
+        if (!batch_chk) {
+            std::cerr << batch_chk.reason << " (got --batch " << max_batch
+                      << ", --kv " << kv_arg << ", --elastic " << (elastic ? 1 : 0) << ")\n";
             return 2;
         }
 
@@ -1875,3 +1964,4 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+} // namespace strata::glimmer
