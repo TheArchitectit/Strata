@@ -10931,17 +10931,14 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     args = cfg.get("args")
     if not isinstance(args, list):
         return
-    model_val = None
-    for i, tok in enumerate(args):
-        if tok in ("--native", "--model") and i + 1 < len(args):
-            model_val = str(args[i + 1])
-            break
-    if not model_val:
+    model_p = muse_kind.model_path({"args": args})
+    if model_p is None:
         return
+    model_val = str(model_p)
     base = model_val.replace("\\", "/").rsplit("/", 1)[-1].lower()
     exe = str(cfg.get("exe") or "")
-    exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    generic_exe = (not exe) or exe == "component:strata-engine" or exe_base in ("strata", "strata.exe")
+    exe_stem = muse_kind._base(exe).split("component:", 1)[-1].removesuffix(".exe")
+    generic_exe = (not exe) or exe_stem in ("strata", "strata-engine")
     if hy4_kind.is_hy4_model_path(model_val) or "--engram" in args:
         if cfg.get("arch") != hy4_kind.ARCH:
             cfg["arch"] = hy4_kind.ARCH
@@ -10960,7 +10957,7 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     elif muse_kind.is_muse_model_path(model_val):
         if cfg.get("arch") != muse_kind.ARCH:
             cfg["arch"] = muse_kind.ARCH
-        if generic_exe and not muse_kind._has_flag(args, "--glimmer"):
+        if not exe:
             cfg["exe"] = muse_kind.REFERENCE
     elif ("inkling" in base and (base.endswith(".strata") or base.endswith(".gguf"))) or "--dspark" in args:
         if cfg.get("arch") != inkling_kind.ARCH:

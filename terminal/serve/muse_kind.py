@@ -157,11 +157,38 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
 
 
 def model_path(cfg: dict) -> Path | None:
-    args = cfg.get("args") or []
-    for key in ("--model", "--native"):
-        if key in args and args.index(key) + 1 < len(args):
-            return Path(args[args.index(key) + 1])
-    return None
+    """Extract the model path with last-wins semantics across --model/--native (and = forms), matching generate.cpp."""
+    args = (cfg or {}).get("args")
+    if not isinstance(args, (list, tuple)):
+        return None
+    found: str | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        s = str(args[i])
+        if s == "--":
+            break
+        if s in ("--model", "--native"):
+            if i + 1 < n:
+                found = str(args[i + 1])
+                i += 2
+                continue
+            break
+        if s.startswith("--model=") and len(s) > 8:
+            found = s[8:]
+            i += 1
+            continue
+        if s.startswith("--native=") and len(s) > 9:
+            found = s[9:]
+            i += 1
+            continue
+        if s in _TWO_VALUE_FLAGS:
+            i += 3
+        elif s in _ONE_VALUE_FLAGS:
+            i += 2
+        else:
+            i += 1
+    return Path(found) if found else None
 
 
 def refuse(engine, req: dict) -> None:
@@ -435,7 +462,8 @@ def write_images(sources, load, normalize, cancel=None) -> list[str]:
             data = normalize(raw) if normalize is not None else raw
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
-            fd, path = tempfile.mkstemp(prefix="strata_muse_img_", suffix=".png")
+            suffix = ".bmp" if data[:2] == b"BM" else ".jpg" if data[:3] == b"\xff\xd8\xff" else ".png"
+            fd, path = tempfile.mkstemp(prefix="strata_muse_img_", suffix=suffix)
             try:
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)

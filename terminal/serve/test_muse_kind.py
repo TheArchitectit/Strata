@@ -83,17 +83,44 @@ class DetectTest(unittest.TestCase):
         self.assertFalse(K.is_muse({"exe": "strata", "args": ["--draft", "--glimmer", "--model", "other.gguf"]}))
         self.assertFalse(K.is_muse({"exe": "strata", "args": ["--model", "x.gguf", "--", "--glimmer"]}))
 
-    def test_autocorrect_preserves_explicit_unified_glimmer_exe(self):
+    def test_autocorrect_preserves_unified_glimmer_exe(self):
         from serve import server
-        cfg = {"exe": "/opt/bin/strata", "args": ["--glimmer", "--model", "muse-glimmer.gguf"]}
-        server._autocorrect_shape_config(cfg)
-        self.assertEqual(cfg["arch"], K.ARCH)
-        self.assertEqual(cfg["exe"], "/opt/bin/strata")
-        # Without --glimmer, generic strata still rewrites to the reference engine.
-        cfg2 = {"exe": "/opt/bin/strata", "args": ["--model", "muse-glimmer.gguf"]}
-        server._autocorrect_shape_config(cfg2)
-        self.assertEqual(cfg2["arch"], K.ARCH)
-        self.assertEqual(cfg2["exe"], K.REFERENCE)
+        for exe, args in (
+            ("/opt/bin/strata", ["--glimmer", "--model", "muse-glimmer.gguf"]),
+            ("/opt/bin/strata", ["--model", "muse-glimmer.gguf"]),
+            ("component:strata-engine", ["--model", "muse-glimmer.gguf"]),
+            ("strata-engine.exe", ["--native=muse-glimmer.gguf"]),
+        ):
+            with self.subTest(exe=exe, args=args):
+                cfg = {"exe": exe, "args": list(args)}
+                server._autocorrect_shape_config(cfg)
+                self.assertEqual(cfg["arch"], K.ARCH)
+                self.assertEqual(cfg["exe"], exe)
+                self.assertFalse(K.uses_muse_reader(cfg["exe"]))
+                self.assertIs(server.vision_reader_class(cfg), server.Vision)
+        # Empty exe defaults to REFERENCE; explicit legacy component:strata-muse stays MuseVision.
+        cfg_empty = {"exe": "", "args": ["--model", "muse-glimmer.gguf"]}
+        server._autocorrect_shape_config(cfg_empty)
+        self.assertEqual(cfg_empty["arch"], K.ARCH)
+        self.assertEqual(cfg_empty["exe"], K.REFERENCE)
+        cfg_legacy = {"exe": "component:strata-muse", "args": ["--model", "muse-glimmer.gguf"]}
+        server._autocorrect_shape_config(cfg_legacy)
+        self.assertEqual(cfg_legacy["arch"], K.ARCH)
+        self.assertEqual(cfg_legacy["exe"], "component:strata-muse")
+        self.assertTrue(K.uses_muse_reader(cfg_legacy["exe"]))
+        self.assertIs(server.vision_reader_class(cfg_legacy), server.MuseVision)
+
+    def test_arity_tables_match_generate_cpp(self):
+        import re
+        gen_cpp = TERMINAL.parent / "engine" / "src" / "program" / "generate.cpp"
+        text = gen_cpp.read_text(encoding="utf-8")
+        m = re.search(r"static int strata_cli_value_arity\(.*?\n\}\n", text, re.S)
+        self.assertIsNotNone(m)
+        body = m.group(0)
+        two = set(re.findall(r'"(--[^"]+)"', body.split("one_val")[0]))
+        one = set(re.findall(r'"(--[^"]+)"', body.split("one_val")[1]))
+        self.assertEqual(K._TWO_VALUE_FLAGS, two)
+        self.assertEqual(K._ONE_VALUE_FLAGS, one)
 
     def test_other_engines(self):
         self.assertFalse(K.is_muse(None))
@@ -107,8 +134,32 @@ class ModelPathTest(unittest.TestCase):
         cfg = {"args": ["--tier-hot", "52", "--model", "/m/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf"]}
         self.assertEqual(K.model_path(cfg), Path("/m/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf"))
         self.assertEqual(K.model_path({"args": ["--native", "/m/x.gguf"]}), Path("/m/x.gguf"))
+        self.assertEqual(K.model_path({"args": ["--model=/m/eq1.gguf"]}), Path("/m/eq1.gguf"))
+        self.assertEqual(K.model_path({"args": ["--native=/m/eq2.gguf"]}), Path("/m/eq2.gguf"))
+        self.assertEqual(K.model_path({"args": ["--native", "a", "--model", "b"]}), Path("b"))
+        self.assertEqual(K.model_path({"args": ["--model", "a", "--native", "b"]}), Path("b"))
+        self.assertEqual(K.model_path({"args": ["--model", "a", "--", "--model", "b"]}), Path("a"))
+        self.assertIsNone(K.model_path({"args": ["--draft", "--model", "foo"]}))
         self.assertIsNone(K.model_path({"args": ["--model"]}))
+        self.assertIsNone(K.model_path({"args": ["--model="]}))
         self.assertIsNone(K.model_path({}))
+
+    def test_write_images_suffix_matches_magic_bytes(self):
+        import os
+        samples = [
+            (b"BM\x36\x00\x00\x00fakebmp", ".bmp"),
+            (b"\xff\xd8\xff\xe0fakejpg", ".jpg"),
+            (b"\x89PNG\r\n\x1a\nfakepng", ".png"),
+        ]
+        paths = K.write_images([s for s, _ in samples], lambda x: x, None)
+        try:
+            self.assertEqual([Path(p).suffix for p in paths], [ext for _, ext in samples])
+        finally:
+            for p in paths:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
     def test_model_path_detection(self):
         self.assertTrue(K.is_muse_model_path("/m/Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf"))
