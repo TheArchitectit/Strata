@@ -9,13 +9,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 using strata::glimmer::GlimmerFamilyDescriptor;
+using strata::glimmer::GlimmerRuntimeFlags;
 using strata::glimmer::GlimmerTensorContract;
 using strata::glimmer::PlanCheck;
 using strata::glimmer::image_placeholder_error;
 using strata::glimmer::kMuseGlimmerDescriptor;
+using strata::glimmer::parse_env_bool;
+using strata::glimmer::penalty_counts_prompt;
 using strata::glimmer::validate_batch_policy;
+using strata::glimmer::validate_hip_device;
 using strata::glimmer::validate_swa_resume;
 
 static_assert(kMuseGlimmerDescriptor.valid(), "kMuseGlimmerDescriptor must be valid");
@@ -26,6 +31,10 @@ static_assert(!validate_swa_resume(4096, 2048, 10, 2056, 4096, false).ok, "earli
 static_assert(validate_swa_resume(4096, 2048, 10, 2057, 4096, false).ok, "earliest=10 >= oldest=10 must pass");
 static_assert(validate_batch_policy(1, 3, true).ok, "max_batch=1 must allow q4+elastic");
 static_assert(!validate_batch_policy(2, 0, true).ok, "max_batch>1 + elastic must fail");
+static_assert(validate_hip_device(32).ok, "HIP wave32 must pass");
+static_assert(!validate_hip_device(64).ok, "HIP wave64 must fail");
+static_assert(!validate_hip_device(0).ok, "HIP warpSize=0 must fail");
+static_assert(!validate_hip_device(-1).ok, "HIP warpSize=-1 must fail");
 static_assert(image_placeholder_error(1, 0) != nullptr, "(1, 0) must be rejected");
 static_assert(image_placeholder_error(0, 1) == nullptr, "(0, 1) must be accepted");
 
@@ -185,10 +194,106 @@ static void check_image_placeholders() {
     }
 }
 
+static void check_hip_device() {
+    const PlanCheck ok = validate_hip_device(32);
+    assert(static_cast<bool>(ok) && ok.ok);
+
+    for (int ws : {64, 0, -1}) {
+        const PlanCheck r = validate_hip_device(ws);
+        assert(!r.ok && r.reason != nullptr && r.reason[0] != '\0');
+        const std::string_view msg(r.reason);
+        assert(msg.find("wave32") != std::string_view::npos ||
+               msg.find("wave64") != std::string_view::npos);
+    }
+}
+
+static void check_env_flags() {
+    // Fallback cases.
+    assert(parse_env_bool(nullptr, false) == false);
+    assert(parse_env_bool(nullptr, true) == true);
+    assert(parse_env_bool("", false) == false);
+    assert(parse_env_bool("", true) == true);
+    assert(parse_env_bool("unknown", false) == false);
+    assert(parse_env_bool("unknown", true) == true);
+    assert(parse_env_bool("2", false) == false);
+    assert(parse_env_bool("2", true) == true);
+
+    // Explicit false spellings.
+    for (const char* v : {"0", "false", "FALSE", "off", "OFF", "no", "NO"}) {
+        assert(parse_env_bool(v, true) == false);
+        assert(parse_env_bool(v, false) == false);
+    }
+
+    // Explicit true spellings.
+    for (const char* v : {"1", "true", "TRUE", "on", "ON", "yes", "YES"}) {
+        assert(parse_env_bool(v, false) == true);
+        assert(parse_env_bool(v, true) == true);
+    }
+
+    // STRATA_PENALTY_PROMPT default is false (matches glimmer_engine.cu:3660 and hip/glimmer_hip.cu:315).
+    assert(penalty_counts_prompt(nullptr) == false);
+    assert(penalty_counts_prompt("") == false);
+    assert(penalty_counts_prompt("maybe") == false);
+    for (const char* v : {"0", "false", "FALSE", "off", "OFF", "no", "NO"}) {
+        assert(penalty_counts_prompt(v) == false);
+    }
+    for (const char* v : {"1", "true", "TRUE", "on", "ON", "yes", "YES"}) {
+        assert(penalty_counts_prompt(v) == true);
+    }
+
+    // GlimmerRuntimeFlags::from_lookup deterministic map checks.
+    struct EnvEntry {
+        const char* key;
+        const char* val;
+    };
+    auto make_lookup = [](const EnvEntry* entries, std::size_t n) {
+        return [entries, n](const char* key) -> const char* {
+            for (std::size_t i = 0; i < n; ++i) {
+                if (std::strcmp(entries[i].key, key) == 0) return entries[i].val;
+            }
+            return nullptr;
+        };
+    };
+
+    {
+        const GlimmerRuntimeFlags defaults =
+            GlimmerRuntimeFlags::from_lookup([](const char*) -> const char* { return nullptr; });
+        assert(defaults.penalty_prompt == false);
+        assert(defaults.bf16_prefill == false);
+        assert(defaults.fuse_q8_epi == true);
+    }
+    {
+        const EnvEntry overrides[] = {
+            {"STRATA_PENALTY_PROMPT", "1"},
+            {"GLIMMER_BF16_PREFILL", "true"},
+            {"GLIMMER_FUSE_Q8_EPI", "0"},
+        };
+        const GlimmerRuntimeFlags flags =
+            GlimmerRuntimeFlags::from_lookup(make_lookup(overrides, 3));
+        assert(flags.penalty_prompt == true);
+        assert(flags.bf16_prefill == true);
+        assert(flags.fuse_q8_epi == false);
+    }
+    {
+        const EnvEntry mixed[] = {
+            {"STRATA_PENALTY_PROMPT", "yes"},
+            {"GLIMMER_BF16_PREFILL", "bogus"},
+            {"GLIMMER_FUSE_Q8_EPI", "off"},
+        };
+        const GlimmerRuntimeFlags flags =
+            GlimmerRuntimeFlags::from_lookup(make_lookup(mixed, 3));
+        assert(flags.penalty_prompt == true);
+        assert(flags.bf16_prefill == false);
+        assert(flags.fuse_q8_epi == false);
+    }
+}
+
 int main() {
     check_descriptors();
     check_swa_resume();
     check_batch_policy();
+    check_hip_device();
+    check_env_flags();
     check_image_placeholders();
     std::puts("glimmer_plan_test passed");
     return 0;

@@ -193,10 +193,11 @@ The single-GPU AMD HIP backend lives under `engine/src/glimmer/hip/`:
 
 HIP shares `glimmer_config.hpp`, `glimmer_protocol.hpp` (`emit_done16`), `glimmer_main.cpp`,
 `glimmer_vision.cpp`, and `nc_iq_tables.hpp` (MIT-attributed IQ4_NL table from
-`strata-quant-common.h`). Current HIP limitations: single GPU only (`--gpus 1`), `--batch 1`,
-fixed KV (`fp16`, `q8_0`, or `q4_0`; no `q5_0` or `--elastic 1`), and post-block RMS norm /
-image-embedding ingest aligned with CUDA. Re-compilation and real-GPU validation on `gfx1030`
-(including Golden-36 KLD/top-1) remain pending after this hardening pass.
+`strata-quant-common.h`). The HIP RDNA2/3/4 path requires wave32 (`warpSize == 32`) and fails
+cleanly at startup on wave64 GPUs. Current HIP limitations: single GPU only (`--gpus 1`),
+`--batch 1`, fixed KV (`fp16`, `q8_0`, or `q4_0`; no `q5_0` or `--elastic 1`), and post-block
+RMS norm / image-embedding ingest aligned with CUDA. Re-compilation and real-GPU validation on
+`gfx1030` (including Golden-36 KLD/top-1) remain pending after this hardening pass.
 
 Reference works credited in earlier drafts include LeoStehlik/skeptikal-strata and Francesco Moca's
 Gufo extension. No model weights or external worker binaries are bundled.
