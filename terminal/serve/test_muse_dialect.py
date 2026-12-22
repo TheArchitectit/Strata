@@ -749,7 +749,11 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
             '<atem:invoke name="f"><atem:parameter name="x">NaN</atem:parameter></atem:invoke>',
             '<atem:invoke name="f"><atem:parameter name="x">[NaN, Infinity, -Infinity]</atem:parameter></atem:invoke>',
             '<atem:invoke name="f"><atem:parameter name="x">{"v": Infinity}</atem:parameter></atem:invoke>',
+            '<atem:invoke name="f"><atem:parameter name="x">{"v": 1e999}</atem:parameter></atem:invoke>',
+            '<atem:invoke name="f"><atem:parameter name="x">[-1e999]</atem:parameter></atem:invoke>',
             '<tool_call><function=f><arguments>{"v": NaN}</arguments></function></tool_call>',
+            '<function=f><arguments>{"x":1e999}</arguments></function>',
+            '<function=f><arguments>{"x":-1e999}</arguments></function>',
         ]
         for body in cases:
             with self.subTest(body=body):

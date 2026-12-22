@@ -70,7 +70,30 @@ class DetectTest(unittest.TestCase):
 
     def test_encode_path_escapes_percent_and_spaces(self):
         self.assertEqual(K.encode_path(r"C:\My Pics\100% ok.png"), r"C:\My%20Pics\100%25%20ok.png")
+        self.assertEqual(K.encode_path("/tmp/a\rb\nc\td.png"), "/tmp/a%0Db%0Ac%09d.png")
         self.assertEqual(K.encode_path("/tmp/simple.png"), "/tmp/simple.png")
+
+    def test_has_flag_matches_generate_cpp_arity_and_double_dash(self):
+        self.assertFalse(K._has_flag(["--draft", "--glimmer", "--model", "other.gguf"], "--glimmer"))
+        self.assertFalse(K._has_flag(["--image-cache-dir", "--glimmer"], "--glimmer"))
+        self.assertFalse(K._has_flag(["--export-tokenizer", "m.gguf", "--glimmer"], "--glimmer"))
+        self.assertFalse(K._has_flag(["--model", "x.gguf", "--", "--glimmer"], "--glimmer"))
+        self.assertTrue(K._has_flag(["--export-tokenizer", "m.gguf", "out", "--glimmer"], "--glimmer"))
+        self.assertTrue(K._has_flag(["--draft", "d.gguf", "--glimmer", "--model", "m.gguf"], "--glimmer"))
+        self.assertFalse(K.is_muse({"exe": "strata", "args": ["--draft", "--glimmer", "--model", "other.gguf"]}))
+        self.assertFalse(K.is_muse({"exe": "strata", "args": ["--model", "x.gguf", "--", "--glimmer"]}))
+
+    def test_autocorrect_preserves_explicit_unified_glimmer_exe(self):
+        from serve import server
+        cfg = {"exe": "/opt/bin/strata", "args": ["--glimmer", "--model", "muse-glimmer.gguf"]}
+        server._autocorrect_shape_config(cfg)
+        self.assertEqual(cfg["arch"], K.ARCH)
+        self.assertEqual(cfg["exe"], "/opt/bin/strata")
+        # Without --glimmer, generic strata still rewrites to the reference engine.
+        cfg2 = {"exe": "/opt/bin/strata", "args": ["--model", "muse-glimmer.gguf"]}
+        server._autocorrect_shape_config(cfg2)
+        self.assertEqual(cfg2["arch"], K.ARCH)
+        self.assertEqual(cfg2["exe"], K.REFERENCE)
 
     def test_other_engines(self):
         self.assertFalse(K.is_muse(None))

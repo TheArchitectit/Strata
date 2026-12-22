@@ -10960,7 +10960,7 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     elif muse_kind.is_muse_model_path(model_val):
         if cfg.get("arch") != muse_kind.ARCH:
             cfg["arch"] = muse_kind.ARCH
-        if generic_exe:
+        if generic_exe and not muse_kind._has_flag(args, "--glimmer"):
             cfg["exe"] = muse_kind.REFERENCE
     elif ("inkling" in base and (base.endswith(".strata") or base.endswith(".gguf"))) or "--dspark" in args:
         if cfg.get("arch") != inkling_kind.ARCH:
@@ -11022,6 +11022,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                 if done.returncode == 0 and (tpath / "vocab.json").is_file():
                     print(f"[strata] exported missing tokenizer via {exe.name} -> {tpath}", flush=True)
                     return True
+                if done.returncode != 0:
+                    print(f"[strata] --export-tokenizer failed (rc={done.returncode}): {(done.stderr or '').strip()[:300]}", flush=True)
         except Exception:                               # noqa: BLE001
             pass
         return False

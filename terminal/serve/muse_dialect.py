@@ -18,6 +18,7 @@ A literal ` to=...<|message|>` that is not at a channel boundary is text: the di
 from __future__ import annotations
 
 import json
+import math
 import re
 
 MSG = "<|message|>"
@@ -103,6 +104,13 @@ def _reject_nonfinite(tok: str):
     raise ValueError(f"non-finite JSON constant: {tok}")
 
 
+def _parse_finite_float(tok: str) -> float:
+    val = float(tok)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {tok}")
+    return val
+
+
 def _typed(value: str):
     """A parameter's text as the value it means: true / false / null literal, JSON for a list or object, else the text itself."""
     s = value.strip()
@@ -114,7 +122,7 @@ def _typed(value: str):
         return None
     if s[:1] in ("[", "{"):
         try:
-            return json.loads(s, parse_constant=_reject_nonfinite)
+            return json.loads(s, parse_float=_parse_finite_float, parse_constant=_reject_nonfinite)
         except ValueError:
             pass
     return value
@@ -284,7 +292,7 @@ def calls_in(block: str, is_string=None) -> list[str]:
                 return out
             raw_args = block[m.end():end]
             try:
-                params = json.loads(raw_args, parse_constant=_reject_nonfinite)
+                params = json.loads(raw_args, parse_float=_parse_finite_float, parse_constant=_reject_nonfinite)
             except ValueError:
                 params = raw_args.strip()
             args = params if isinstance(params, dict) else {"input": params}
