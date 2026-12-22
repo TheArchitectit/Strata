@@ -25,13 +25,13 @@ __global__ void neox(float* a, int pos) {
     p[D / 2] = s * x + c * y;
 }
 
-// All 16 queries see the SAME interval [anchor + 1 - window, anchor + 16).
+// Query row sees [pos + row + 1 - window, pos + 16).
 // A wave computes one score at a time, then the block reduces over the interval.
 __global__ void attend(const float* query, const __half* kc, const __half* vc, float* y, int pos) {
     __shared__ float scores[Ring], scratch[kThreads];
     const int row = blockIdx.y, h = blockIdx.x, head = h / (H / HK);
     const int tid = threadIdx.x, lane = tid & 31;
-    const int begin = pos >= Window ? pos + 1 - Window : 0, len = pos + Block - begin;
+    const int begin = pos + row >= Window ? pos + row + 1 - Window : 0, len = pos + Block - begin;
     const int qoff = (row * H + h) * D;
     float values[4];
     for (int j = 0; j < 4; ++j) values[j] = query[qoff + lane + 32 * j];

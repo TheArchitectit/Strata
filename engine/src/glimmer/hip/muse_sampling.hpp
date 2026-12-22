@@ -13,6 +13,12 @@ namespace strata::museglimmer {
 
 using strata::qwen35::Sampling;
 
+inline constexpr int draft_tokens_budget(int max_drafts, int remaining_tokens, int context_room) noexcept {
+    const int total_allowed = remaining_tokens < context_room ? remaining_tokens : context_room;
+    if (max_drafts <= 0 || total_allowed <= 1) return 0;
+    return max_drafts < (total_allowed - 1) ? max_drafts : (total_allowed - 1);
+}
+
 /// The qwen35 engine's sampler (src/qwen35/q36_engine.cu, sample()): penalties, greedy at temperature 0, else
 /// top-k / min-p / top-p (retaining the full vocabulary when top_k <= 0), drawn with the request's seed.
 inline int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {

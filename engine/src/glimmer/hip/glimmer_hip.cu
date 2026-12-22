@@ -43,7 +43,7 @@ struct Verify {
                           std::mt19937_64& rng, const Sampling& sampling = {},
                           const std::vector<int32_t>& history = {}, int eos = -1, int eot = -1) {
         const int pos = s.pos;
-        auto ids = draft.propose(anchor, pos, std::min(limit, remaining - 1));
+        auto ids = draft.propose(anchor, pos, draft_tokens_budget(limit, remaining, s.ctx - pos));
         proposed += (int)ids.size();
         ids.insert(ids.begin(), anchor);
         const int n = (int)ids.size(), vocab = (int)m.n_vocab, width = (int)m.n_embd;
@@ -95,6 +95,15 @@ struct GlimmerEngine::Impl {
         s.pos = pos;
     }
 
+    int max_ring() const {
+        return s.ring.empty() ? 0 : *std::max_element(s.ring.begin(), s.ring.end());
+    }
+
+    void note_written(int exclusive_end) {
+        const int ring = max_ring();
+        if (ring > 0 && exclusive_end > ring) oldest = std::max(oldest, exclusive_end - ring);
+    }
+
     bool feed(const int32_t* ids, int count, const float* pixels = nullptr,
               const std::function<bool(int, int)>& progress = nullptr) {
         const int total = count;
@@ -105,6 +114,7 @@ struct GlimmerEngine::Impl {
             int n = std::min(count, s.batch);
             const auto start = Clock::now();
             forward_batch(m, s, ids, n, count == n, pixels ? &pixels : nullptr);
+            note_written(s.pos);
             ids += n;
             count -= n;
             if (progress && !progress(total - count, total)) return false;
@@ -316,7 +326,6 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
     std::vector<float> logits(m.n_vocab);
     std::vector<int32_t> result;
-    const int ring = *std::max_element(s.ring.begin(), s.ring.end());
     p.verify.accepted = p.verify.proposed = 0;
     int pending = -1;
     int written = s.pos;
@@ -325,7 +334,10 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
         if (id < 0) {
             CK(cudaMemcpy(logits.data(), s.logits, logits.size()*sizeof(float), cudaMemcpyDeviceToHost));
             for (float value : logits)
-                if (!std::isfinite(value)) throw std::runtime_error("nonfinite target logits");
+                if (!std::isfinite(value)) {
+                    invalidate_cache();
+                    throw std::runtime_error("nonfinite target logits");
+                }
             id = sample(logits, sampling, history, rng);
         }
         ++stats.rounds;
@@ -354,7 +366,7 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
         if (opts.penalties_active()) history.insert(history.end(), block.begin(), block.end());
         if ((emit && !emit(block)) || done) break;
     }
-    if (ring) p.oldest = std::max(p.oldest, written - ring);
+    p.note_written(written);
     if (reuse && offset < 0) {
         p.cached = ids;
         p.cached.insert(p.cached.end(), result.begin(), result.end());
