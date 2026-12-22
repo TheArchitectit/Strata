@@ -1,7 +1,7 @@
 // Optional CPU cold FFN decode (AVX2/FMA/F16C on x86-64, portable scalar
 // fallback elsewhere). Read the same pinned GGUF bytes that prefill streams
 // to the GPU. Only the activation and result cross PCIe.
-#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && ((defined(__FMA__) && defined(__F16C__)) || defined(_MSC_VER))
 #include <immintrin.h>
 #define MUSE_CPU_AVX2 1
 #else
