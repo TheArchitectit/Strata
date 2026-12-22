@@ -139,6 +139,7 @@ struct DFlash {
     __half *kc[df::Layers] = {}, *vc[df::Layers] = {};
     df::Candidate *parts = nullptr, *top = nullptr;
     int capacity = 0;
+    std::vector<int> target_layers;
     strata::museglimmer::DraftSpan span;
     size_t bytes = 0;
 
@@ -221,12 +222,34 @@ struct DFlash {
         expect("dflash.selector_rank", Rank);
         expect("dflash.selector_top_k", Top);
         expect("tokenizer.ggml.mask_token_id", 201818);
-        const auto* taps = file.get("dflash.target_layers");
         const auto* swa = file.get("dflash.attention.sliding_window_pattern");
-        if (!taps || taps->items.size() != Layers || !swa || swa->items.size() != Layers)
-            fail("incompatible target layer or SWA pattern");
+        if (!swa || swa->items.size() != Layers)
+            fail("incompatible SWA pattern");
         for (int l = 0; l < Layers; ++l)
-            if (taps->items[l].num() != 2 + 12 * l || !swa->items[l].num()) fail("unexpected taps or SWA");
+            if (!swa->items[l].num()) fail("unexpected SWA");
+        const auto* taps = file.get("dflash.target_layers");
+        if (!taps) {
+            target_layers = {2, 14, 26, 38, 50};
+        } else {
+            if (taps->type != strata::MetaType::ARRAY || taps->items.size() != Layers ||
+                taps->count != taps->items.size())
+                fail("incompatible dflash.target_layers array");
+            target_layers.reserve(Layers);
+            for (int l = 0; l < Layers; ++l) {
+                int64_t val = 0;
+                std::string err;
+                if (!read_meta_int(taps->items[l], "dflash.target_layers", 1, m.n_layers, val, err))
+                    fail(err);
+                target_layers.push_back((int) val);
+            }
+        }
+        if (target_layers.size() != Layers)
+            fail("incompatible target layer count");
+        for (int l = 0; l < Layers; ++l) {
+            const int tl = target_layers[l];
+            if (tl < 1 || tl > m.n_layers || (l > 0 && tl <= target_layers[l - 1]))
+                fail("dflash.target_layers out of bounds or unsorted");
+        }
 
         // Split fc into five input slices. Each slice begins on a Q4_K block
         // boundary, so no dequantization or full-width activation scratch is needed.
@@ -294,9 +317,15 @@ struct DFlash {
 
     void tap(int layer, const float* residual, int pos, int n) {
         using namespace df;
-        // GGUF names the *input* of the next layer. We see the current layer's output.
-        if (layer < 1 || layer > 49 || (layer - 1) % 12) return;
-        const int part = (layer - 1) / 12;
+        // GGUF names the *input* of the next layer (1-based). We see the current 0-based layer's output.
+        int part = -1;
+        for (int i = 0; i < (int) target_layers.size(); ++i) {
+            if (layer + 1 == target_layers[i]) {
+                part = i;
+                break;
+            }
+        }
+        if (part < 0) return;
         if (n < 1 || n > capacity || pos < 0 || pos != span.end)
             fail("noncontiguous target positions or invalid batch");
         gemm_rows(state, fuse[part], residual, part ? partial : context, n);

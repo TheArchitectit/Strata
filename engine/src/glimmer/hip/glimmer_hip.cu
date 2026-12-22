@@ -1,5 +1,6 @@
 // Single-device wave32 implementation of the common Glimmer engine.
 #include "../glimmer_engine.hpp"
+#include "../glimmer_plan.hpp"
 #include "../glimmer_vision.hpp"
 #include <thread>
 #include "muse_sampling.hpp"
@@ -80,6 +81,7 @@ struct GlimmerEngine::Impl {
     std::vector<int32_t> cached;
     int oldest = 0;
     int duty = 100;
+    bool penalty_prompt = false;
 
     ~Impl() {
         s.dflash = nullptr;
@@ -141,6 +143,11 @@ GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assista
         p.duty = std::atoi(duty);
         if (p.duty < 1 || p.duty > 100) throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
     }
+    p.penalty_prompt = strata::glimmer::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    const auto dev_chk = strata::glimmer::validate_hip_device(prop.warpSize);
+    if (!dev_chk) throw std::runtime_error(dev_chk.reason);
     std::string err;
     size_t before, after, total;
     CK(query_mem_info(&before, &total));
@@ -176,7 +183,7 @@ GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assista
         p.draft = std::make_unique<DFlash>(m, p.s, assistant);
         p.verify.init(m, hip.draft_tokens);
         p.dc.enabled = true;
-        p.dc.target_layers = {2, 14, 26, 38, 50};
+        p.dc.target_layers = p.draft->target_layers;
         p.s.dflash = p.draft.get();
     }
     CK(query_mem_info(&after, &total));
@@ -312,9 +319,7 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& ids, in
             }
             history.assign(src.begin() + opts.pen_from, src.end());
         } else {
-            const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
-            const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
-            if (counts_prompt) {
+            if (p.penalty_prompt) {
                 history = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
                     ? *penalty_prompt_override
                     : ids;
