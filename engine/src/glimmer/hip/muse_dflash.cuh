@@ -8,6 +8,7 @@ namespace df {
 constexpr int N = 6656, F = 19968, H = 32, HK = 8, D = 128, Q = H * D, KV = HK * D;
 constexpr int Layers = 5, Vocab = 202048, Block = 16, Window = 2048, Ring = Window + Block;
 constexpr int Groups = N / 16, Rank = 256, Top = 16;
+constexpr int32_t MaskToken = 201818;
 constexpr float Eps = 1e-5f;
 
 __global__ void repeat_mask(float* x) {
@@ -221,9 +222,10 @@ struct DFlash {
         expect("dflash.conv_group_size", 16);
         expect("dflash.selector_rank", Rank);
         expect("dflash.selector_top_k", Top);
-        expect("tokenizer.ggml.mask_token_id", 201818);
+        expect("tokenizer.ggml.mask_token_id", MaskToken);
         const auto* swa = file.get("dflash.attention.sliding_window_pattern");
-        if (!swa || swa->items.size() != Layers)
+        if (!swa || swa->type != strata::MetaType::ARRAY || swa->items.size() != Layers ||
+            swa->count != swa->items.size())
             fail("incompatible SWA pattern");
         for (int l = 0; l < Layers; ++l)
             if (!swa->items[l].num()) fail("unexpected SWA");
@@ -360,7 +362,7 @@ struct DFlash {
         // Never shorten the mask block: attention inside the block is bidirectional.
         span.record(pos + Block);  // mask writes extend beyond the verified positions
         embed(target, anchor, x);
-        embed(target, 201818, x + N);
+        embed(target, MaskToken, x + N);
         repeat_mask<<<(Block - 2) * N / 256, 256>>>(x);
         auto enter = [&](const std::string& base) {
             k_rms<<<Block, kThreads>>>(x, norm(base + "norm.weight"), h, N, Eps);

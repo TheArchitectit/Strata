@@ -16,6 +16,7 @@ namespace strata::museglimmer::prefix {
 // trust a file name, patch count, hash alone, or a partially matched picture.
 inline size_t common(const std::vector<int32_t>& cached, const std::vector<int32_t>& ids,
                      const std::vector<float>& previous, const std::vector<float>& rows, size_t width) {
+    if (width == 0 && (!previous.empty() || !rows.empty())) return 0;
     size_t pos = 0, offset = 0;
     while (pos < cached.size() && pos < ids.size() && cached[pos] == ids[pos]) {
         if (ids[pos] != -1) {
@@ -27,8 +28,8 @@ inline size_t common(const std::vector<int32_t>& cached, const std::vector<int32
         size_t cached_end = first;
         while (cached_end < cached.size() && cached[cached_end] == -1) ++cached_end;
         const size_t run = pos - first;
-        if (cached_end != pos ||
-            (width != 0 && run > std::numeric_limits<size_t>::max() / width))
+        if (cached_end != pos || width == 0 ||
+            run > std::numeric_limits<size_t>::max() / width)
             return first;
         const size_t count = run * width;
         if (count > previous.size() || offset > previous.size() - count ||
@@ -50,6 +51,7 @@ inline size_t skipped(const std::vector<int32_t>& ids, size_t reuse, size_t widt
 }
 
 inline bool available(size_t pos, int oldest, int64_t window) {
+    if (oldest < 0 || window < 0) return false;
     return oldest == 0 || (int64_t)pos + 1 - window >= oldest;
 }
 

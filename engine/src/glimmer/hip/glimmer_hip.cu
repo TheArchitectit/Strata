@@ -2,6 +2,7 @@
 #include "../glimmer_engine.hpp"
 #include "../glimmer_plan.hpp"
 #include "../glimmer_vision.hpp"
+#include <cerrno>
 #include <thread>
 #include "muse_sampling.hpp"
 #include "muse_prefix.hpp"
@@ -127,21 +128,35 @@ struct GlimmerEngine::Impl {
     }
 };
 
-GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assistant,
-        int gpus, int ctx, KvMode kv, bool elastic, int, const std::string& projector,
-        bool, int, const std::string&, int, int, int split, int max_batch, HipOptions hip)
+GlimmerEngine::GlimmerEngine(const GlimmerLaunchConfig& cfg)
     : impl_(std::make_unique<Impl>()) {
-    if (max_batch != 1) throw std::invalid_argument("HIP requires --batch 1");
-    if (gpus != 1 || split || elastic || kv == KvMode::Q5_0)
+    const auto launch_chk = strata::glimmer::validate_launch_config(cfg);
+    if (!launch_chk) throw std::invalid_argument(launch_chk.reason);
+    const auto hip_chk = strata::glimmer::validate_hip_options(cfg.hip, cfg.max_context, Model::kSlotsMax);
+    if (!hip_chk) throw std::invalid_argument(hip_chk.reason);
+    if (cfg.max_batch != 1) throw std::invalid_argument("HIP requires --batch 1");
+    if (cfg.gpus != 1 || cfg.split_layer || cfg.elastic || cfg.kv_mode == KvMode::Q5_0)
         throw std::invalid_argument("HIP requires one GPU, fixed KV and fp16, q8_0 or q4_0");
-    if (ctx < 256 || hip.chunk < 16 || hip.chunk > 65535 || hip.draft_tokens < 1 ||
-        hip.draft_tokens > 15 || hip.slots < 2 || hip.slots > Model::kSlotsMax)
-        throw std::invalid_argument("invalid context, chunk, draft length or tier slots");
+    if (!cfg.mmproj_keep_ram || cfg.image_cache_mib != 512 || !cfg.image_cache_dir.empty() ||
+        cfg.image_cache_disk_mib != 2048 || cfg.image_cache_disk_days != 30) {
+        std::fprintf(stderr, "strata-muse: HIP ignores mmproj_keep_ram and image cache options\n");
+    }
+    const std::string& path = cfg.target_gguf;
+    const std::string& assistant = cfg.draft_gguf;
+    const int ctx = cfg.max_context;
+    const KvMode kv = cfg.kv_mode;
+    const std::string& projector = cfg.mmproj_path;
+    const HipOptions& hip = cfg.hip;
     auto& p = *impl_;
     auto& m = p.m;
     if (const char* duty = std::getenv("MUSE_PREFILL_DUTY")) {
-        p.duty = std::atoi(duty);
-        if (p.duty < 1 || p.duty > 100) throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
+        if (*duty == '\0') throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(duty, &end, 10);
+        if (errno != 0 || end == duty || *end != '\0' || v < 1 || v > 100)
+            throw std::invalid_argument("MUSE_PREFILL_DUTY must be 1..100");
+        p.duty = static_cast<int>(v);
     }
     p.penalty_prompt = strata::glimmer::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
     cudaDeviceProp prop{};
@@ -190,6 +205,15 @@ GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assista
     p.bytes = before > after ? before - after : 0;
 }
 
+GlimmerEngine::GlimmerEngine(const std::string& path, const std::string& assistant,
+        int gpus, int ctx, KvMode kv, bool elastic, int kv_init_tokens, const std::string& projector,
+        bool mmproj_keep_ram, int image_cache_mib, const std::string& image_cache_dir,
+        int image_cache_disk_mib, int image_cache_disk_days, int split, int max_batch, HipOptions hip)
+    : GlimmerEngine(GlimmerLaunchConfig{
+          path, assistant, gpus, ctx, kv, elastic, kv_init_tokens, projector,
+          mmproj_keep_ram, image_cache_mib, image_cache_dir,
+          image_cache_disk_mib, image_cache_disk_days, split, max_batch, hip}) {}
+
 GlimmerEngine::~GlimmerEngine() = default;
 const GlimmerConfig& GlimmerEngine::config() const { return impl_->cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->dc; }
@@ -237,12 +261,16 @@ void GlimmerEngine::prefill_tokens(const int32_t* ids, int n, int pos,
     if (!impl_->feed(ids, n, nullptr, on_chunk)) invalidate_cache();
 }
 
-void GlimmerEngine::ingest_embeddings(const float* rows, int n, int pos,
+bool GlimmerEngine::ingest_embeddings(const float* rows, int n, int pos,
         const std::function<bool(int, int)>& on_chunk) {
     impl_->position(pos, n);
     impl_->cached.clear();
     std::vector<int32_t> ids(n, -1);
-    if (!impl_->feed(ids.data(), n, rows, on_chunk)) invalidate_cache();
+    if (!impl_->feed(ids.data(), n, rows, on_chunk)) {
+        invalidate_cache();
+        return false;
+    }
+    return true;
 }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& path, int pos, int& n, std::string& err,
@@ -255,9 +283,15 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& path, int pos, in
         err = "invalid image projection";
         return false;
     }
-    try { ingest_embeddings(image.emb.data(), image.n_tokens, pos, on_chunk); }
+    bool ok = false;
+    try { ok = ingest_embeddings(image.emb.data(), image.n_tokens, pos, on_chunk); }
     catch (const CudaError&) { throw; }
     catch (const std::exception& e) { invalidate_cache(); err = e.what(); return false; }
+    if (!ok) {
+        n = 0;
+        err = "cancelled";
+        return false;
+    }
     n = image.n_tokens;
     return true;
 }
