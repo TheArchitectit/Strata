@@ -33,6 +33,12 @@ struct GlimmerFamilyDescriptor {
     int swa_window = 2048;
     int default_max_context = 32768;
     int default_vocab_size = 202048;
+    int kPatchTokenId = 200092;
+    int kImageStartTokenId = 200080;
+    int kImageEndTokenId = 200081;
+    int default_image_size = 896;
+    int default_patch_size = 14;
+    int default_merge_size = 2;
     std::string_view default_drafter{"dflash2"};
     GlimmerTensorContract tensors{};
 
@@ -44,6 +50,12 @@ struct GlimmerFamilyDescriptor {
                swa_window >= 0 &&
                default_max_context > 0 &&
                default_vocab_size > 0 &&
+               kPatchTokenId >= 0 && kPatchTokenId < default_vocab_size &&
+               kImageStartTokenId >= 0 && kImageStartTokenId < default_vocab_size &&
+               kImageEndTokenId >= 0 && kImageEndTokenId < default_vocab_size &&
+               default_image_size > 0 &&
+               default_patch_size > 0 &&
+               default_merge_size > 0 &&
                !default_drafter.empty() &&
                tensors.valid();
     }

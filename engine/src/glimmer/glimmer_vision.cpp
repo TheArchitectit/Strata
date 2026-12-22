@@ -17,7 +17,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
 
@@ -73,7 +73,7 @@ inline size_t ggml_row_bytes(int type, int n_in) {
     }
 }
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__FMA__)
 inline float hsum256(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -88,7 +88,7 @@ inline float hsum256(__m256 v) {
 
 float dot_row(int type, const uint8_t* wrow, const float* x, int n_in) {
     float acc = 0.0f;
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__FMA__)
     if (type == 0) {
         __m256 vsum = _mm256_setzero_ps();
         const float* wf = reinterpret_cast<const float*>(wrow);

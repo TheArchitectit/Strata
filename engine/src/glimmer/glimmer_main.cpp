@@ -713,7 +713,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 if (n_active > 0) window();
                 continue;
             }
-            constexpr int32_t kPatchId = 200092;
+            constexpr int32_t kPatchId = kMuseGlimmerDescriptor.kPatchTokenId;
             std::size_t b_placeholders = 0;
             for (int32_t id : r.ids) {
                 if (id == kPatchId) ++b_placeholders;
@@ -996,9 +996,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         }
 
         // Validate image placeholders and framing tokens before any KV write for every request.
-        constexpr int32_t kPatchId = 200092;
-        constexpr int32_t kImgStartId = 200080;
-        constexpr int32_t kImgEndId = 200081;
+        constexpr int32_t kPatchId = kMuseGlimmerDescriptor.kPatchTokenId;
+        constexpr int32_t kImgStartId = kMuseGlimmerDescriptor.kImageStartTokenId;
+        constexpr int32_t kImgEndId = kMuseGlimmerDescriptor.kImageEndTokenId;
         std::size_t placeholders = 0;
         for (int32_t id : r.ids) {
             if (id == kPatchId) ++placeholders;
