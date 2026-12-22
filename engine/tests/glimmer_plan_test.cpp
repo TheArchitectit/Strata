@@ -1,0 +1,195 @@
+#undef NDEBUG
+// Pure-host contract tests for Glimmer plan validation, SWA resume rules,
+// batch policy checks, and image placeholder protocol validation.
+
+#include "glimmer_plan.hpp"
+#include "glimmer_protocol.hpp"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+using strata::glimmer::GlimmerFamilyDescriptor;
+using strata::glimmer::GlimmerTensorContract;
+using strata::glimmer::PlanCheck;
+using strata::glimmer::image_placeholder_error;
+using strata::glimmer::kMuseGlimmerDescriptor;
+using strata::glimmer::validate_batch_policy;
+using strata::glimmer::validate_swa_resume;
+
+static_assert(kMuseGlimmerDescriptor.valid(), "kMuseGlimmerDescriptor must be valid");
+static_assert(kMuseGlimmerDescriptor.tensors.valid(), "kMuseGlimmerDescriptor.tensors must be valid");
+static_assert(validate_swa_resume(4096, 2048, 0, 1, 4096, false).ok, "pre-eviction pos0=1 must pass");
+static_assert(validate_swa_resume(4096, 2048, 0, 2046, 4096, false).ok, "pre-eviction pos0=2046 must pass");
+static_assert(!validate_swa_resume(4096, 2048, 10, 2056, 4096, false).ok, "earliest=9 < oldest=10 must fail");
+static_assert(validate_swa_resume(4096, 2048, 10, 2057, 4096, false).ok, "earliest=10 >= oldest=10 must pass");
+static_assert(validate_batch_policy(1, 3, true).ok, "max_batch=1 must allow q4+elastic");
+static_assert(!validate_batch_policy(2, 0, true).ok, "max_batch>1 + elastic must fail");
+static_assert(image_placeholder_error(1, 0) != nullptr, "(1, 0) must be rejected");
+static_assert(image_placeholder_error(0, 1) == nullptr, "(0, 1) must be accepted");
+
+static void check_descriptors() {
+    assert(kMuseGlimmerDescriptor.valid());
+    assert(kMuseGlimmerDescriptor.tensors.valid());
+    // Golden field pins for GlimmerFamilyDescriptor and GlimmerTensorContract.
+    assert(kMuseGlimmerDescriptor.arch_key == "muse-glimmer");
+    assert(kMuseGlimmerDescriptor.arch_alias == "muse_glimmer");
+    assert(kMuseGlimmerDescriptor.display_name == "Muse-Glimmer-1.5-30B");
+    assert(kMuseGlimmerDescriptor.num_layers == 52);
+    assert(kMuseGlimmerDescriptor.swa_window == 2048);
+    assert(kMuseGlimmerDescriptor.default_max_context == 32768);
+    assert(kMuseGlimmerDescriptor.default_vocab_size == 202048);
+    assert(kMuseGlimmerDescriptor.default_drafter == "dflash2");
+    assert(kMuseGlimmerDescriptor.tensors.layer_prefix == "blk.");
+    assert(kMuseGlimmerDescriptor.tensors.dense_qkv_role == "attn_q.weight");
+    assert(kMuseGlimmerDescriptor.tensors.ffn_gate_role == "ffn_gate.weight");
+    assert(kMuseGlimmerDescriptor.tensors.ffn_up_role == "ffn_up.weight");
+    assert(kMuseGlimmerDescriptor.tensors.ffn_down_role == "ffn_down.weight");
+    assert(kMuseGlimmerDescriptor.tensors.tokenizer_kind == "gguf-bpe");
+    assert(kMuseGlimmerDescriptor.tensors.container_format == "gguf");
+
+    GlimmerTensorContract bad_tensors{};
+    bad_tensors.layer_prefix = "";
+    assert(!bad_tensors.valid());
+
+    GlimmerFamilyDescriptor bad_desc = kMuseGlimmerDescriptor;
+    bad_desc.num_layers = 0;
+    assert(!bad_desc.valid());
+
+    bad_desc = kMuseGlimmerDescriptor;
+    bad_desc.tensors.tokenizer_kind = "";
+    assert(!bad_desc.valid());
+}
+
+static void check_swa_resume() {
+    constexpr int sw_win = 2048;
+    constexpr int ring_cap = 4096;
+    constexpr int kv_valid_end = 4096;
+
+    // target_swa_oldest == 0: MUST pass for every pos0 in 0..4096 (including all of 1..2046).
+    for (int pos0 = 0; pos0 <= 4096; ++pos0) {
+        const PlanCheck r = validate_swa_resume(ring_cap, sw_win, 0, pos0, kv_valid_end, false);
+        assert(static_cast<bool>(r));
+        assert(r.ok);
+    }
+
+    // target_swa_oldest > 0: pass iff earliest = max(0, pos0 + 1 - sw_win) >= oldest.
+    for (int64_t oldest : {int64_t(1), int64_t(512), int64_t(2048)}) {
+        // pos0 <= 0 always resets cleanly even when oldest > 0.
+        assert(validate_swa_resume(ring_cap, sw_win, oldest, 0, kv_valid_end, false).ok);
+        for (int pos0 = 1; pos0 <= 4096; ++pos0) {
+            const int64_t raw = static_cast<int64_t>(pos0) + 1 - sw_win;
+            const int64_t earliest = (raw > 0) ? raw : 0;
+            const bool expect_ok = (earliest >= oldest);
+            const PlanCheck r = validate_swa_resume(ring_cap, sw_win, oldest, pos0, kv_valid_end, false);
+            assert(r.ok == expect_ok);
+            if (!r.ok) {
+                assert(r.reason != nullptr && r.reason[0] != '\0');
+            }
+        }
+    }
+
+    // Corrupted KV fails for any pos0 > 0, passes for pos0 <= 0.
+    assert(validate_swa_resume(ring_cap, sw_win, 0, 0, kv_valid_end, true).ok);
+    for (int pos0 : {1, 16, 2046, 4096}) {
+        const PlanCheck r = validate_swa_resume(ring_cap, sw_win, 0, pos0, kv_valid_end, true);
+        assert(!r.ok && r.reason != nullptr && r.reason[0] != '\0');
+    }
+
+    // pos0 > kv_valid_end fails.
+    {
+        const PlanCheck r = validate_swa_resume(ring_cap, sw_win, 0, 101, 100, false);
+        assert(!r.ok && r.reason != nullptr && r.reason[0] != '\0');
+    }
+
+    // target_swa_ring_cap == 0 (linear KV): passes regardless of target_swa_oldest.
+    for (int pos0 = 0; pos0 <= 4096; ++pos0) {
+        assert(validate_swa_resume(0, sw_win, 1024, pos0, kv_valid_end, false).ok);
+    }
+
+    // Golden SWA boundary table.
+    struct SwaCase {
+        int ring_cap;
+        int win;
+        int64_t oldest;
+        int pos0;
+        int kv_valid_end;
+        bool corrupted;
+        bool expected_ok;
+    };
+    const SwaCase golden[] = {
+        {4096, 2048,    0,    0, 4096, false, true},
+        {4096, 2048,    0,    1, 4096, false, true},
+        {4096, 2048,    0, 2046, 4096, false, true},
+        {4096, 2048,    1, 2047, 4096, false, false},
+        {4096, 2048,    1, 2048, 4096, false, true},
+        {4096, 2048,   41, 2087, 4096, false, false},
+        {4096, 2048,   41, 2088, 4096, false, true},
+        { 512,   64,   88,  150,  600, false, false},
+        { 512,   64,   88,  151,  600, false, true},
+        { 512,   64,   88,  151,  150, false, false},
+        { 512,   64,   88,  151,  600, true,  false},
+        { 512,   64,   88,    0,  600, true,  true},
+        {   0,   64,   88,   10,  600, false, true},
+    };
+    for (const auto& c : golden) {
+        const PlanCheck r = validate_swa_resume(c.ring_cap, c.win, c.oldest, c.pos0, c.kv_valid_end, c.corrupted);
+        assert(r.ok == c.expected_ok);
+    }
+}
+
+static void check_batch_policy() {
+    // max_batch < 1 fails for all kv modes and elastic settings.
+    for (int mb : {-2, 0}) {
+        for (int kv = 0; kv <= 3; ++kv) {
+            for (bool elastic : {false, true}) {
+                const PlanCheck r = validate_batch_policy(mb, kv, elastic);
+                assert(!r.ok && r.reason != nullptr && r.reason[0] != '\0');
+            }
+        }
+    }
+
+    // max_batch == 1 passes for all kv modes and elastic settings.
+    for (int kv = 0; kv <= 3; ++kv) {
+        assert(validate_batch_policy(1, kv, false).ok);
+        assert(validate_batch_policy(1, kv, true).ok);
+    }
+
+    // max_batch > 1: elastic fails; q5/q4 fail; fp16/q8 non-elastic pass.
+    for (int mb : {2, 4, 16}) {
+        for (int kv = 0; kv <= 3; ++kv) {
+            const PlanCheck re = validate_batch_policy(mb, kv, true);
+            assert(!re.ok && re.reason != nullptr && re.reason[0] != '\0');
+        }
+        assert(validate_batch_policy(mb, 0, false).ok);
+        assert(validate_batch_policy(mb, 1, false).ok);
+        const PlanCheck r_q5 = validate_batch_policy(mb, 2, false);
+        const PlanCheck r_q4 = validate_batch_policy(mb, 3, false);
+        assert(!r_q5.ok && r_q5.reason != nullptr && r_q5.reason[0] != '\0');
+        assert(!r_q4.ok && r_q4.reason != nullptr && r_q4.reason[0] != '\0');
+    }
+}
+
+static void check_image_placeholders() {
+    // Accepted pairs: (0,0), (0,1), (1,1), (2,2)
+    assert(image_placeholder_error(0, 0) == nullptr);
+    assert(image_placeholder_error(0, 1) == nullptr);
+    assert(image_placeholder_error(1, 1) == nullptr);
+    assert(image_placeholder_error(2, 2) == nullptr);
+
+    // Rejected pairs: (0,2), (1,2), (2,1), (1,0)
+    for (const auto& pair : (const std::size_t[][2]){{0, 2}, {1, 2}, {2, 1}, {1, 0}}) {
+        const char* err = image_placeholder_error(pair[0], pair[1]);
+        assert(err != nullptr && err[0] != '\0');
+    }
+}
+
+int main() {
+    check_descriptors();
+    check_swa_resume();
+    check_batch_policy();
+    check_image_placeholders();
+    std::puts("glimmer_plan_test passed");
+    return 0;
+}

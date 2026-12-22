@@ -51,10 +51,15 @@ run_ids() {
         tail -n 20 "$TMP/err" >&2
         return "$rc"
     }
-    out=$(sed -n 's/^ids: //p' "$TMP/out")
+    out=$(tr -d '\r' <"$TMP/out" | sed -n 's/^ids: //p')
     if [ -z "$out" ]; then
-        echo "strata-glimmer produced no ids line for kv=$kv split=$split; stderr:" >&2
+        echo "strata-glimmer produced no non-empty ids line for kv=$kv split=$split; stderr:" >&2
         tail -n 20 "$TMP/err" >&2
+        return 1
+    fi
+    line_count=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
+    if [ "$line_count" -ne 1 ]; then
+        echo "strata-glimmer produced $line_count ids lines for kv=$kv split=$split" >&2
         return 1
     fi
     printf '%s\n' "$out" | grep -Eq '^[0-9]+( [0-9]+)*$' || {
@@ -74,12 +79,12 @@ for kv in fp16 q8_0 q5_0 q4_0; do
         esac
         a=$(run_ids "$kv" 0 "$ids")
         b=$(run_ids "$kv" 1 "$ids")
-        [ "$a" = "$b" ] || { echo "MISMATCH split kv=$kv $name"; exit 1; }
+        [ "$a" = "$b" ] || { echo "MISMATCH split kv=$kv $name" >&2; exit 1; }
         echo "ok split kv=$kv $name"
     done
 done
 
 a=$(run_ids fp16 1 "$IDS_1025")
 b=$(run_ids q8_0 1 "$IDS_1025")
-[ "$a" = "$b" ] || { echo "MISMATCH fp16 vs q8_0 1025"; exit 1; }
+[ "$a" = "$b" ] || { echo "MISMATCH fp16 vs q8_0 1025" >&2; exit 1; }
 echo "ok fp16 vs q8_0 1025"
