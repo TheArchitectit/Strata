@@ -4702,6 +4702,136 @@ static void test_swa_resume_ring_window(const TempDir& tmp) {
     std::printf("[PASS] test_swa_resume_ring_window (max_diff=%.6g)\n", static_cast<double>(max_diff));
 }
 
+static void check_zero_ulp_bits(const std::vector<float>& a, const std::vector<float>& b,
+                                const std::string& label) {
+    CHECK_EQ(a.size(), b.size(), label + " size mismatch");
+    check_all_finite(a, (label + " lhs").c_str());
+    check_all_finite(b, (label + " rhs").c_str());
+    for (size_t i = 0; i < a.size(); ++i) {
+        uint32_t ua = 0, ub = 0;
+        std::memcpy(&ua, &a[i], sizeof(ua));
+        std::memcpy(&ub, &b[i], sizeof(ub));
+        if (ua != ub) {
+            std::ostringstream oss;
+            oss << label << " 0-ULP mismatch at idx=" << i
+                << " a=" << a[i] << " (0x" << std::hex << ua << ")"
+                << " b=" << b[i] << " (0x" << ub << std::dec << ")";
+            throw TestFailure(oss.str());
+        }
+    }
+}
+
+static int argmax_logit(const std::vector<float>& logits) {
+    CHECK_TRUE(!logits.empty(), "argmax_logit requires non-empty logits");
+    int best = 0;
+    for (size_t i = 1; i < logits.size(); ++i) {
+        if (logits[i] > logits[best]) best = static_cast<int>(i);
+    }
+    return best;
+}
+
+static std::vector<float> download_engine_logits(GlimmerEngine& eng, int vocab_size) {
+    auto& w = eng.impl_->ws[0];
+    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    std::vector<float> logits(static_cast<size_t>(vocab_size));
+    GLIMMER_CUDA_CHECK(cudaMemcpy(logits.data(), w.logits,
+                                  logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    return logits;
+}
+
+static void test_zero_ulp_determinism_and_graph_parity(const TempDir& tmp) {
+    SynthTargetSpec spec;
+    spec.n_layers = 4;
+    spec.n_embd = 256;
+    spec.n_ff = 512;
+    spec.n_head = 2;
+    spec.n_kv = 2;
+    spec.head_dim = 128;
+    spec.vocab = 256;
+    spec.sw_win = 16;
+    spec.mat_type = 8; // Q8_0
+    spec.seed = 0x20260000ULL;
+    const auto p = tmp.path / "target_zero_ulp.gguf";
+    write_synthetic_target_gguf(p, spec);
+
+    const std::vector<int32_t> prefix = {2, 11, 23, 37, 53, 71, 89, 107, 131, 149, 173, 199};
+    const int32_t tok_next = 42;
+    const int pos_next = static_cast<int>(prefix.size());
+
+    auto run_eager_once = [&](GlimmerEngine& eng) -> std::vector<float> {
+        eng.prefill_tokens(prefix.data(), static_cast<int>(prefix.size()), 0);
+        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/false);
+        return download_engine_logits(eng, spec.vocab);
+    };
+
+    // Subcheck A: Run-to-run 0-ULP determinism across two fresh engines (Fp16).
+    std::vector<float> ref_static_fp16;
+    {
+        GlimmerLaunchConfig cfg;
+        cfg.target_gguf = p.string();
+        cfg.gpus = 1;
+        cfg.max_context = 256;
+        cfg.kv_mode = KvMode::Fp16;
+        GlimmerEngine eng_a(cfg);
+        GlimmerEngine eng_b(cfg);
+        const auto logits_a = run_eager_once(eng_a);
+        const auto logits_b = run_eager_once(eng_b);
+        check_zero_ulp_bits(logits_a, logits_b, "run-to-run determinism (Fp16)");
+        ref_static_fp16 = logits_a;
+
+        // Subcheck D: GlimmerLaunchConfig ctor vs legacy positional ctor (0-ULP).
+        GlimmerEngine eng_legacy(p.string(), "", 1, 256, KvMode::Fp16);
+        const auto logits_legacy = run_eager_once(eng_legacy);
+        check_zero_ulp_bits(logits_a, logits_legacy, "GlimmerLaunchConfig vs legacy ctor (Fp16)");
+        CHECK_EQ(argmax_logit(logits_a), argmax_logit(logits_legacy),
+                 "GlimmerLaunchConfig vs legacy ctor argmax mismatch");
+    }
+
+    // Subcheck B: Eager vs CUDA Graph graph_t1 capture & replay 0-ULP parity (Fp16 + Q8_0).
+    for (KvMode kvm : {KvMode::Fp16, KvMode::Q8_0}) {
+        const std::string tag = (kvm == KvMode::Fp16) ? "Fp16" : "Q8_0";
+        GlimmerLaunchConfig cfg;
+        cfg.target_gguf = p.string();
+        cfg.gpus = 1;
+        cfg.max_context = 256;
+        cfg.kv_mode = kvm;
+        GlimmerEngine eng(cfg);
+        eng.prefill_tokens(prefix.data(), static_cast<int>(prefix.size()), 0);
+        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/false);
+        const auto logits_eager = download_engine_logits(eng, spec.vocab);
+
+        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/true);
+        CHECK_TRUE(eng.impl_->graph_t1 != nullptr,
+                   "graph_t1 must be captured for 0-ULP parity (" + tag + ")");
+        const auto logits_cap = download_engine_logits(eng, spec.vocab);
+
+        eng.impl_->forward_target(&tok_next, 1, pos_next, true, false, /*allow_graph=*/true);
+        const auto logits_rep = download_engine_logits(eng, spec.vocab);
+
+        check_zero_ulp_bits(logits_eager, logits_cap, "eager vs graph_t1 capture (" + tag + ")");
+        check_zero_ulp_bits(logits_eager, logits_rep, "eager vs graph_t1 replay (" + tag + ")");
+    }
+
+    // Subcheck C: Static KV vs Elastic VMM 0-ULP parity (Fp16).
+    {
+        GlimmerLaunchConfig cfg_el;
+        cfg_el.target_gguf = p.string();
+        cfg_el.gpus = 1;
+        cfg_el.max_context = 256;
+        cfg_el.kv_mode = KvMode::Fp16;
+        cfg_el.elastic = true;
+        cfg_el.kv_init_tokens = 64;
+        GlimmerEngine eng_el(cfg_el);
+        const auto logits_el = run_eager_once(eng_el);
+        check_zero_ulp_bits(ref_static_fp16, logits_el, "static KV vs elastic VMM (Fp16)");
+        CHECK_EQ(argmax_logit(ref_static_fp16), argmax_logit(logits_el),
+                 "static KV vs elastic VMM argmax mismatch");
+    }
+
+    std::printf("[PASS] test_zero_ulp_determinism_and_graph_parity (0-ULP bit-exact)\n");
+}
+
 } // namespace
 
 int main() {
@@ -4741,6 +4871,7 @@ int main() {
         test_batch_multislot_sampling_and_isolation(tmp);
         test_bugsquash_regressions(tmp, prop);
         test_swa_resume_ring_window(tmp);
+        test_zero_ulp_determinism_and_graph_parity(tmp);
 
         std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
         return 0;
