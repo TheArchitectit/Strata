@@ -106,4 +106,47 @@ inline constexpr PlanCheck validate_batch_policy(int max_batch, int kv_mode /*0=
     return {true, ""};
 }
 
+inline constexpr PlanCheck validate_hip_device(int warp_size) noexcept {
+    if (warp_size == 32) {
+        return {true, ""};
+    }
+    return {false, "HIP muse-glimmer kernels require wave32 (RDNA2/3/4); wave64 devices are not yet supported"};
+}
+
+inline bool parse_env_bool(const char* val, bool fallback) noexcept {
+    if (val == nullptr || val[0] == '\0') {
+        return fallback;
+    }
+    const std::string_view sv(val);
+    if (sv == "0" || sv == "false" || sv == "FALSE" ||
+        sv == "off" || sv == "OFF" || sv == "no" || sv == "NO") {
+        return false;
+    }
+    if (sv == "1" || sv == "true" || sv == "TRUE" ||
+        sv == "on" || sv == "ON" || sv == "yes" || sv == "YES") {
+        return true;
+    }
+    return fallback;
+}
+
+inline bool penalty_counts_prompt(const char* env_val) noexcept {
+    // Matches glimmer_engine.cu and hip/glimmer_hip.cu: default is false unless explicitly enabled.
+    return parse_env_bool(env_val, false);
+}
+
+struct GlimmerRuntimeFlags {
+    bool penalty_prompt = false;
+    bool bf16_prefill = false;
+    bool fuse_q8_epi = true;
+
+    template <typename Lookup>
+    static GlimmerRuntimeFlags from_lookup(Lookup&& lookup) {
+        GlimmerRuntimeFlags flags;
+        flags.penalty_prompt = penalty_counts_prompt(lookup("STRATA_PENALTY_PROMPT"));
+        flags.bf16_prefill = parse_env_bool(lookup("GLIMMER_BF16_PREFILL"), false);
+        flags.fuse_q8_epi = parse_env_bool(lookup("GLIMMER_FUSE_Q8_EPI"), true);
+        return flags;
+    }
+};
+
 } // namespace strata::glimmer

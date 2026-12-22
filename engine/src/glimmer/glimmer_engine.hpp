@@ -59,14 +59,12 @@ struct BatchResult {
     RunStats stats;
 };
 
-#ifdef STRATA_GLIMMER_HIP
 struct HipOptions {
     int hot_layers = -1;
     int slots = 4;
     int chunk = 128;
     int draft_tokens = 4;
 };
-#endif
 
 class GlimmerEngine {
 public:
@@ -79,11 +77,8 @@ public:
                   int image_cache_disk_mib = 2048,
                   int image_cache_disk_days = 30,
                   int split_layer = 0,
-                  int max_batch = 1
-#ifdef STRATA_GLIMMER_HIP
-                  , HipOptions hip = {}
-#endif
-                  );
+                  int max_batch = 1,
+                  HipOptions hip = {});
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;

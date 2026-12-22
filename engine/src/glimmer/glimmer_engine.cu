@@ -423,6 +423,7 @@ struct GlimmerEngine::Impl {
     KvMode kv_mode = KvMode::Fp16;
     bool elastic = false;
     bool use_kv_split = true;
+    GlimmerRuntimeFlags runtime_flags;
     int kv_init_tokens = 4096;
     int kv_mapped_tokens = 0;
     std::string mmproj_path;
@@ -798,6 +799,7 @@ struct GlimmerEngine::Impl {
           elastic(use_elastic),
           use_kv_split(std::getenv("GLIMMER_KV_SPLIT") == nullptr ||
                        std::atoi(std::getenv("GLIMMER_KV_SPLIT")) != 0),
+          runtime_flags(GlimmerRuntimeFlags::from_lookup([](const char* k) { return std::getenv(k); })),
           kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
           mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
         const PlanCheck batch_chk = validate_batch_policy(batch_n, static_cast<int>(kv), use_elastic);
@@ -1593,7 +1595,7 @@ struct GlimmerEngine::Impl {
             strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
             if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
                 nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
-                static const bool use_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr);
+                const bool use_bf16_pf = runtime_flags.bf16_prefill;
                 const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
                                          mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14 ||
                                          mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
@@ -1932,9 +1934,7 @@ struct GlimmerEngine::Impl {
 
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
-            static const bool fuse_q8_epi =
-                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
-                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool fuse_q8_epi = runtime_flags.fuse_q8_epi;
             const bool wo_q8 = will_consume_q8_1(w, lw.wo, T);
             const bool can_fuse_wo = fuse_q8_epi && wo_q8 && T <= 16 && ((q_dim & 31) == 0);
             bool did_fuse_s2_gate = false;
@@ -2206,9 +2206,7 @@ struct GlimmerEngine::Impl {
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, T, H, cfg.rms_eps, w.stream);
 
             // FFN: gate, up, SwiGLU (in-place into ffn_g == ffn_act), down
-            static const bool fuse_q8_epi_ffn =
-                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
-                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool fuse_q8_epi_ffn = runtime_flags.fuse_q8_epi;
             const bool dn_q8 = will_consume_q8_1(w, lw.wffn_down, T);
             const bool can_fuse_dn = fuse_q8_epi_ffn && dn_q8 && T <= 16 && ((I & 31) == 0);
             bool did_fuse_ffn_gu = false;
@@ -2650,9 +2648,7 @@ struct GlimmerEngine::Impl {
                 }
             }
 
-            static const bool fuse_q8_epi =
-                (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
-                 std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
+            const bool fuse_q8_epi = runtime_flags.fuse_q8_epi;
             const bool can_fuse_wo = fuse_q8_epi && will_consume_q8_1(w, lw.wo, B) && ((q_dim & 31) == 0);
             if (can_fuse_wo) {
                 kernels::k_attn_gate_quant_q8_1<<<(B * q_dim + 255) / 256, 256, 0, w.stream>>>(
@@ -2978,7 +2974,7 @@ struct GlimmerEngine::Impl {
             strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
             if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
                 nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
-                static const bool use_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr);
+                const bool use_bf16_pf = runtime_flags.bf16_prefill;
                 const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
                                          mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14 ||
                                          mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
@@ -3293,12 +3289,14 @@ GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& 
                              const std::string& mmproj_path, bool mmproj_keep_ram,
                              int image_cache_mib, const std::string& image_cache_dir,
                              int image_cache_disk_mib, int image_cache_disk_days, int split_layer,
-                             int max_batch)
+                             int max_batch, HipOptions hip)
     : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode,
                                    elastic, kv_init_tokens, mmproj_path, mmproj_keep_ram,
                                    image_cache_mib, image_cache_dir,
                                    image_cache_disk_mib, image_cache_disk_days, split_layer,
-                                   max_batch)) {}
+                                   max_batch)) {
+    (void)hip;
+}
 
 GlimmerEngine::~GlimmerEngine() = default;
 
@@ -3657,8 +3655,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             pen_hist.assign(src.begin() + opts.pen_from, src.end());
         } else {
-            const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
-            const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
+            const bool counts_prompt = impl_->runtime_flags.penalty_prompt;
             if (counts_prompt) {
                 if (penalty_prompt_override != nullptr && !penalty_prompt_override->empty()) {
                     pen_hist = *penalty_prompt_override;
@@ -4184,8 +4181,7 @@ bool GlimmerEngine::prefill_slot(
             }
             pen_hist.assign(src.begin() + opts.pen_from, src.end());
         } else {
-            const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
-            const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
+            const bool counts_prompt = impl_->runtime_flags.penalty_prompt;
             if (counts_prompt) {
                 if (penalty_prompt_override != nullptr && !penalty_prompt_override->empty()) {
                     pen_hist = *penalty_prompt_override;

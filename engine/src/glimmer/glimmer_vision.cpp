@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_vision.cpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
 
 #include "glimmer_vision.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -16,7 +17,6 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
-#include <unordered_map>
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
@@ -205,13 +205,6 @@ float dot_row(int type, const uint8_t* wrow, const float* x, int n_in) {
     return acc;
 }
 
-struct TensorInfo {
-    std::vector<int64_t> dims;
-    int type = 0;
-    uint64_t offset = 0;
-    size_t nbytes = 0;
-};
-
 struct RawTensor {
     const uint8_t* data = nullptr;
     int type = 0;
@@ -277,9 +270,7 @@ void layer_norm_batch(const float* x, const float* w, const float* b, float* y, 
 } // namespace
 
 struct GlimmerVision::Impl {
-    std::vector<uint8_t> file_buf;
-    std::unordered_map<std::string, TensorInfo> tensors;
-    uint64_t data_offset = 0;
+    std::unique_ptr<strata::GgufFile> gguf;
 
     int image_size = 896;
     int patch_size = 14;
@@ -299,39 +290,44 @@ struct GlimmerVision::Impl {
     std::vector<LayerWeights> layers;
 
     RawTensor get_tensor(const std::string& name, bool required = true) const {
-        auto it = tensors.find(name);
-        if (it == tensors.end()) {
+        if (!gguf) {
+            if (required) throw std::runtime_error("mmproj GGUF not loaded");
+            return RawTensor{};
+        }
+        const strata::TensorInfo* ti = gguf->find(name);
+        if (!ti) {
             if (required) throw std::runtime_error("mmproj missing tensor: " + name);
             return RawTensor{};
         }
-        const auto& ti = it->second;
-        if (data_offset > file_buf.size() || ti.offset > file_buf.size() - data_offset) {
+        const uint64_t data_start = gguf->data_start();
+        const uint64_t file_sz = gguf->file_size();
+        if (data_start > file_sz || ti->offset > file_sz - data_start) {
             throw std::runtime_error("mmproj tensor out of bounds: " + name);
         }
-        const size_t avail = file_buf.size() - data_offset - ti.offset;
+        const size_t avail = static_cast<size_t>(file_sz - data_start - ti->offset);
         RawTensor r;
-        r.data = file_buf.data() + data_offset + ti.offset;
-        r.type = ti.type;
-        constexpr int64_t kMaxInt = static_cast<int64_t>(std::numeric_limits<int>::max());
-        if (ti.dims.size() == 1) {
-            if (ti.dims[0] <= 0 || ti.dims[0] > kMaxInt) {
+        r.data = gguf->tensor_data(*ti);
+        r.type = static_cast<int>(ti->type);
+        constexpr uint64_t kMaxInt = static_cast<uint64_t>(std::numeric_limits<int>::max());
+        if (ti->shape.size() == 1) {
+            if (ti->shape[0] == 0 || ti->shape[0] > kMaxInt) {
                 throw std::runtime_error("mmproj tensor has invalid shape: " + name);
             }
-            r.n_in = static_cast<int>(ti.dims[0]);
+            r.n_in = static_cast<int>(ti->shape[0]);
             r.n_out = 1;
-        } else if (ti.dims.size() >= 2) {
-            if (ti.dims[0] <= 0 || ti.dims[0] > kMaxInt ||
-                ti.dims[1] <= 0 || ti.dims[1] > kMaxInt) {
+        } else if (ti->shape.size() >= 2) {
+            if (ti->shape[0] == 0 || ti->shape[0] > kMaxInt ||
+                ti->shape[1] == 0 || ti->shape[1] > kMaxInt) {
                 throw std::runtime_error("mmproj tensor has invalid shape: " + name);
             }
-            r.n_in = static_cast<int>(ti.dims[0]);
-            r.n_out = static_cast<int>(ti.dims[1]);
+            r.n_in = static_cast<int>(ti->shape[0]);
+            r.n_out = static_cast<int>(ti->shape[1]);
         }
         r.row_bytes = ggml_row_bytes(r.type, r.n_in);
         if (r.n_in <= 0 || r.n_out <= 0) {
             throw std::runtime_error("mmproj tensor has invalid shape: " + name);
         }
-        if (ti.dims.size() <= 2) {
+        if (ti->shape.size() <= 2) {
             if (r.row_bytes == 0 || static_cast<size_t>(r.n_out) > avail / r.row_bytes) {
                 throw std::runtime_error("mmproj tensor exceeds file bounds: " + name);
             }
@@ -341,15 +337,15 @@ struct GlimmerVision::Impl {
             }
             const size_t max_rows = avail / r.row_bytes;
             size_t n_rows = 1;
-            for (size_t d = 1; d < ti.dims.size(); ++d) {
-                if (ti.dims[d] <= 0) {
+            for (size_t d = 1; d < ti->shape.size(); ++d) {
+                if (ti->shape[d] == 0) {
                     throw std::runtime_error("mmproj tensor has invalid shape: " + name);
                 }
-                const size_t dim = static_cast<size_t>(ti.dims[d]);
-                if (dim > max_rows / n_rows) {
+                const uint64_t dim64 = ti->shape[d];
+                if (dim64 > static_cast<uint64_t>(max_rows / n_rows)) {
                     throw std::runtime_error("mmproj tensor exceeds file bounds: " + name);
                 }
-                n_rows *= dim;
+                n_rows *= static_cast<size_t>(dim64);
             }
         }
         return r;
@@ -373,153 +369,75 @@ GlimmerVision::~GlimmerVision() = default;
 
 bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     auto next = std::make_unique<Impl>();
-
-    FILE* raw_f = std::fopen(mmproj_gguf.c_str(), "rb");
-    if (!raw_f) { err = "cannot open mmproj: " + mmproj_gguf; return false; }
-    struct FileCloser { void operator()(FILE* p) const noexcept { if (p) std::fclose(p); } };
-    std::unique_ptr<FILE, FileCloser> f_owner(raw_f);
-    FILE* f = f_owner.get();
-#ifdef _WIN32
-    _fseeki64(f, 0, SEEK_END);
-    const int64_t fsz = _ftelli64(f);
-    _fseeki64(f, 0, SEEK_SET);
-#else
-    fseeko(f, 0, SEEK_END);
-    const int64_t fsz = ftello(f);
-    fseeko(f, 0, SEEK_SET);
-#endif
-    if (fsz <= 24) { err = "mmproj too small"; return false; }
-    const size_t fsz_u = static_cast<size_t>(fsz);
-    next->file_buf.resize(fsz_u);
-    const size_t nread = std::fread(next->file_buf.data(), 1, fsz_u, f);
-    f_owner.reset();
-    if (nread != fsz_u) { err = "short read on mmproj"; return false; }
-
-    size_t p = 0;
-    auto rd_bytes = [&](void* dst, size_t n) -> bool {
-        if (n > next->file_buf.size() - p) return false;
-        std::memcpy(dst, next->file_buf.data() + p, n);
-        p += n;
-        return true;
-    };
-    auto rd_skip = [&](uint64_t n) -> bool {
-        if (n > static_cast<uint64_t>(next->file_buf.size() - p)) return false;
-        p += static_cast<size_t>(n);
-        return true;
-    };
-    auto rd_u32 = [&](uint32_t& v) { return rd_bytes(&v, 4); };
-    auto rd_i32 = [&](int32_t& v) { return rd_bytes(&v, 4); };
-    auto rd_f32 = [&](float& v) { return rd_bytes(&v, 4); };
-    auto rd_u64 = [&](uint64_t& v) { return rd_bytes(&v, 8); };
-    auto rd_str = [&](std::string& s) -> bool {
-        uint64_t n = 0;
-        if (!rd_u64(n) || n > static_cast<uint64_t>(next->file_buf.size() - p)) return false;
-        s.assign(reinterpret_cast<const char*>(next->file_buf.data() + p), static_cast<size_t>(n));
-        p += static_cast<size_t>(n);
-        return true;
-    };
-    auto val_sz = [](uint32_t ty) -> size_t {
-        switch (ty) {
-        case 0: case 1: case 7: return 1;
-        case 2: case 3: return 2;
-        case 4: case 5: case 6: return 4;
-        case 10: case 11: case 12: return 8;
-        default: return 0;
-        }
-    };
-
-    char magic[4];
-    uint32_t ver = 0;
-    uint64_t nt = 0, nkv = 0;
-    if (!rd_bytes(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
-        !rd_u32(ver) || !rd_u64(nt) || !rd_u64(nkv)) {
-        err = "invalid GGUF header in mmproj";
+    try {
+        next->gguf = std::make_unique<strata::GgufFile>(mmproj_gguf);
+    } catch (const std::exception& e) {
+        err = e.what();
         return false;
     }
 
-    for (uint64_t i = 0; i < nkv; ++i) {
-        std::string k;
-        uint32_t ty = 0;
-        if (!rd_str(k) || !rd_u32(ty)) { err = "truncated mmproj metadata"; return false; }
-        if (ty == 8) {
-            std::string s;
-            if (!rd_str(s)) { err = "truncated mmproj string"; return false; }
-        } else if (ty == 9) {
-            uint32_t et = 0;
-            uint64_t n = 0;
-            if (!rd_u32(et) || !rd_u64(n)) { err = "truncated mmproj array"; return false; }
-            if (et == 8) {
-                for (uint64_t j = 0; j < n; ++j) {
-                    std::string s;
-                    if (!rd_str(s)) { err = "truncated mmproj string array"; return false; }
-                }
-            } else if (et == 6 && n == 3 && (k == "clip.vision.image_mean" || k == "clip.vision.image_std")) {
-                float arr[3] = {};
-                if (!rd_bytes(arr, 12)) { err = "truncated mmproj float array"; return false; }
-                if (k == "clip.vision.image_mean") std::memcpy(next->mean, arr, 12);
-                else std::memcpy(next->std_v, arr, 12);
-            } else {
-                const size_t esz = val_sz(et);
-                if (esz == 0) { err = "unsupported mmproj array element type"; return false; }
-                const size_t rem = next->file_buf.size() - p;
-                if (n > static_cast<uint64_t>(rem / esz)) { err = "truncated mmproj array payload"; return false; }
-                p += static_cast<size_t>(n) * esz;
+    auto read_meta_u32 = [&](const char* key, int& dst) {
+        const auto* mv = next->gguf->get(key);
+        if (!mv) return;
+        if (!strata::meta_is_int_type(mv->type)) {
+            throw std::runtime_error(std::string("mmproj metadata key must be an integer: ") + key);
+        }
+        if (mv->type == strata::MetaType::I8 || mv->type == strata::MetaType::I16 ||
+            mv->type == strata::MetaType::I32 || mv->type == strata::MetaType::I64) {
+            const int64_t sv = static_cast<int64_t>(mv->u);
+            if (sv < 0 || sv > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+                throw std::runtime_error(std::string("mmproj metadata key out of range: ") + key);
             }
-        } else if (ty == 4) {
-            uint32_t v = 0;
-            if (!rd_u32(v)) { err = "truncated mmproj u32"; return false; }
-            if (k == "clip.vision.projection_dim") next->proj_dim = static_cast<int>(v);
-            else if (k == "clip.vision.image_size") next->image_size = static_cast<int>(v);
-            else if (k == "clip.vision.patch_size") next->patch_size = static_cast<int>(v);
-            else if (k == "clip.vision.embedding_length") next->n_embd = static_cast<int>(v);
-            else if (k == "clip.vision.feed_forward_length") next->n_ff = static_cast<int>(v);
-            else if (k == "clip.vision.block_count") next->n_layers = static_cast<int>(v);
-            else if (k == "clip.vision.attention.head_count") next->n_head = static_cast<int>(v);
-            else if (k == "clip.vision.spatial_merge_size") next->merge_size = static_cast<int>(v);
-        } else if (ty == 5) {
-            int32_t v = 0;
-            if (!rd_i32(v)) { err = "truncated mmproj i32"; return false; }
-        } else if (ty == 6) {
-            float v = 0.0f;
-            if (!rd_f32(v)) { err = "truncated mmproj f32"; return false; }
-            if (k == "clip.vision.attention.layer_norm_epsilon") next->eps = v;
-        } else {
-            const size_t esz = val_sz(ty);
-            if (esz == 0 || !rd_skip(esz)) { err = "truncated or unsupported mmproj metadata value"; return false; }
+            dst = static_cast<int>(sv);
+            return;
         }
-    }
-
-    next->tensors.clear();
-    for (uint64_t i = 0; i < nt; ++i) {
-        std::string name;
-        uint32_t nd = 0, tt = 0;
-        uint64_t off = 0;
-        if (!rd_str(name) || !rd_u32(nd)) { err = "truncated mmproj tensor info"; return false; }
-        if (nd == 0 || nd > 4) { err = "mmproj invalid tensor rank"; return false; }
-        const size_t rem = next->file_buf.size() - p;
-        if (static_cast<uint64_t>(nd) > static_cast<uint64_t>(rem / 8u)) {
-            err = "truncated mmproj tensor dims";
-            return false;
+        if (mv->u > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error(std::string("mmproj metadata key out of range: ") + key);
         }
-        TensorInfo ti;
-        ti.dims.resize(nd);
-        for (uint32_t d = 0; d < nd; ++d) {
-            uint64_t dv = 0;
-            if (!rd_u64(dv)) { err = "truncated mmproj tensor dim"; return false; }
-            ti.dims[d] = static_cast<int64_t>(dv);
+        dst = static_cast<int>(mv->u);
+    };
+    auto read_meta_f32 = [&](const char* key, float& dst) {
+        const auto* mv = next->gguf->get(key);
+        if (!mv) return;
+        if (mv->type != strata::MetaType::F32 && mv->type != strata::MetaType::F64) {
+            throw std::runtime_error(std::string("mmproj metadata key must be floating-point: ") + key);
         }
-        if (!rd_u32(tt) || !rd_u64(off)) { err = "truncated mmproj tensor footer"; return false; }
-        ti.type = static_cast<int>(tt);
-        ti.offset = off;
-        next->tensors.emplace(std::move(name), std::move(ti));
-    }
-
-    // GGUF data section starts aligned to 32 bytes
-    if (p > std::numeric_limits<size_t>::max() - 31u) { err = "mmproj data offset overflow"; return false; }
-    next->data_offset = (static_cast<uint64_t>(p) + 31ULL) & ~31ULL;
+        const double dv = mv->num();
+        if (!std::isfinite(dv)) {
+            throw std::runtime_error(std::string("mmproj metadata key must be finite: ") + key);
+        }
+        dst = static_cast<float>(dv);
+    };
+    auto read_meta_f32_3 = [&](const char* key, float dst[3]) {
+        const auto* mv = next->gguf->get(key);
+        if (!mv) return;
+        if (mv->type != strata::MetaType::ARRAY || mv->elem != strata::MetaType::F32 ||
+            mv->count != 3 || mv->items.size() != 3) {
+            throw std::runtime_error(std::string("mmproj metadata key must be F32[3]: ") + key);
+        }
+        for (int i = 0; i < 3; ++i) {
+            const double dv = mv->items[i].num();
+            if (!std::isfinite(dv)) {
+                throw std::runtime_error(std::string("mmproj metadata array entry must be finite: ") + key);
+            }
+            dst[i] = static_cast<float>(dv);
+        }
+    };
 
     Impl* cur = next.get();
     try {
+        read_meta_u32("clip.vision.projection_dim", cur->proj_dim);
+        read_meta_u32("clip.vision.image_size", cur->image_size);
+        read_meta_u32("clip.vision.patch_size", cur->patch_size);
+        read_meta_u32("clip.vision.embedding_length", cur->n_embd);
+        read_meta_u32("clip.vision.feed_forward_length", cur->n_ff);
+        read_meta_u32("clip.vision.block_count", cur->n_layers);
+        read_meta_u32("clip.vision.attention.head_count", cur->n_head);
+        read_meta_u32("clip.vision.spatial_merge_size", cur->merge_size);
+        read_meta_f32("clip.vision.attention.layer_norm_epsilon", cur->eps);
+        read_meta_f32_3("clip.vision.image_mean", cur->mean);
+        read_meta_f32_3("clip.vision.image_std", cur->std_v);
+
         constexpr int64_t kMaxDim = 65536;
         if (cur->image_size <= 0 || cur->image_size > kMaxDim ||
             cur->patch_size <= 0 || cur->patch_size > 1024 ||
@@ -558,18 +476,17 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
         const int merged_dim = mm * cur->n_embd;
 
         auto elem_count = [&](const std::string& name, const RawTensor& t) -> size_t {
-            auto it = cur->tensors.find(name);
-            if (it == cur->tensors.end()) {
+            const strata::TensorInfo* ti = cur->gguf->find(name);
+            if (!ti) {
                 throw std::runtime_error("mmproj missing tensor: " + name);
             }
             size_t total = 1;
-            for (int64_t d : it->second.dims) {
-                if (d <= 0) throw std::runtime_error("mmproj invalid dim in " + name);
-                const size_t ds = static_cast<size_t>(d);
-                if (ds > std::numeric_limits<size_t>::max() / total) {
+            for (uint64_t d : ti->shape) {
+                if (d == 0) throw std::runtime_error("mmproj invalid dim in " + name);
+                if (d > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / total)) {
                     throw std::runtime_error("mmproj tensor element count overflow: " + name);
                 }
-                total *= ds;
+                total *= static_cast<size_t>(d);
             }
             (void)t;
             return total;
@@ -582,8 +499,8 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
             }
         };
         auto check_mat = [&](const RawTensor& t, const std::string& name, int expected_in, int expected_out) {
-            auto it = cur->tensors.find(name);
-            if (it == cur->tensors.end() || it->second.dims.size() != 2 ||
+            const strata::TensorInfo* ti = cur->gguf->find(name);
+            if (!ti || ti->shape.size() != 2 ||
                 t.n_in != expected_in || t.n_out != expected_out || t.row_bytes == 0) {
                 throw std::runtime_error("mmproj matrix shape/type mismatch for " + name +
                                          " (expected [" + std::to_string(expected_in) + ", " +
@@ -610,8 +527,8 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
 
         cur->pos_embd = cur->get_tensor("v.position_embd.weight");
         {
-            auto it = cur->tensors.find("v.position_embd.weight");
-            if (it == cur->tensors.end() || it->second.dims.size() != 2 ||
+            const strata::TensorInfo* ti = cur->gguf->find("v.position_embd.weight");
+            if (!ti || ti->shape.size() != 2 ||
                 cur->pos_embd.type != 0 || cur->pos_embd.n_in != cur->n_embd) {
                 throw std::runtime_error("mmproj v.position_embd.weight shape/type mismatch");
             }
