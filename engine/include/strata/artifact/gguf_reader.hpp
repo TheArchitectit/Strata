@@ -486,7 +486,10 @@ private:
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
         LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
+        if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0) {
+            CloseHandle(h);
+            throw std::runtime_error("cannot stat " + path_);
+        }
         size_ = (uint64_t)li.QuadPart;
         HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!m) {
@@ -506,7 +509,7 @@ private:
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
         fd_ = fd;
         struct stat st{};
-        if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) throw std::runtime_error("fstat failed");
         size_ = (uint64_t)st.st_size;
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");

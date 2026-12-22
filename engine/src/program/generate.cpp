@@ -4417,11 +4417,16 @@ int main(int argc, char** argv) {
     // anything else.  The value itself is consumed again by the option loop below.
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--") == 0) break;
-        if (std::strcmp(argv[i], "--gpu") != 0) {
+        const char* gpu_val = nullptr;
+        if (std::strcmp(argv[i], "--gpu") == 0) {
+            if (i + 1 >= argc) break;
+            gpu_val = argv[i + 1];
+        } else if (std::strncmp(argv[i], "--gpu=", 6) == 0 && argv[i][6] != '\0') {
+            gpu_val = argv[i] + 6;
+        } else {
             i += strata_cli_value_arity(argv[i]);
             continue;
         }
-        if (i + 1 >= argc) break;
         // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
         // would otherwise silently lose to the flag).
         const char* envname = "CUDA_VISIBLE_DEVICES";
@@ -4429,14 +4434,14 @@ int main(int argc, char** argv) {
         envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
 #endif
         const char* prev = ::strata::program::RuntimeConfig::value(envname);
-        if (prev && prev[0] && std::string(prev) != argv[i + 1])
-            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
+        if (prev && prev[0] && std::string(prev) != gpu_val)
+            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", gpu_val, envname, prev);
 #if defined(_WIN32)
         _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-        _putenv_s(envname, argv[i + 1]);
+        _putenv_s(envname, gpu_val);
 #else
         setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
-        setenv(envname, argv[i + 1], 1);
+        setenv(envname, gpu_val, 1);
 #endif
         break;
     }
@@ -4499,6 +4504,7 @@ int main(int argc, char** argv) {
     {
         bool explicit_glimmer = false;
         const char* first_model_path = nullptr;
+        const char* export_tok_model = nullptr;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--") == 0) break;
             if (std::strcmp(argv[i], "--glimmer") == 0) {
@@ -4509,6 +4515,9 @@ int main(int argc, char** argv) {
             if (!first_model_path && i + 1 < argc &&
                 (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0)) {
                 first_model_path = argv[i + 1];
+            } else if (!export_tok_model && i + 2 < argc &&
+                       std::strcmp(argv[i], "--export-tokenizer") == 0) {
+                export_tok_model = argv[i + 1];
             }
             i += arity;
         }
@@ -4528,6 +4537,16 @@ int main(int argc, char** argv) {
             }
             filtered.push_back(nullptr);
             return strata_dispatch_glimmer((int) filtered.size() - 1, filtered.data());
+        }
+        if (!first_model_path && export_tok_model) {
+            strata::ModelFamily family = strata::ModelFamily::Unknown;
+            try {
+                const strata::GgufFile meta(strata::gguf_split_paths(export_tok_model).front());
+                family = strata::model_family(meta);
+            } catch (const std::exception&) {
+                // not readable here: leave non-Muse handling untouched
+            }
+            if (family == strata::ModelFamily::MuseGlimmer) return strata_dispatch_glimmer(argc, argv);
         }
         if (first_model_path) {
             strata::ModelFamily family = strata::ModelFamily::Unknown;
