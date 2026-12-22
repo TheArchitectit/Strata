@@ -15,6 +15,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <deque>
 #include <filesystem>
 #include <iostream>
@@ -212,17 +221,34 @@ struct Cur {
     }
 };
 
+FILE* open_binary_utf8(const std::string& path) {
+#ifdef _WIN32
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) return nullptr;
+    std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wpath[0], wlen);
+    return _wfopen(wpath.c_str(), L"rb");
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
 bool read_tokenizer_meta(const std::string& path, TokMeta& t, std::string& err) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = open_binary_utf8(path);
     if (!f) { err = "cannot open " + path; return false; }
+    struct FileCloser { void operator()(FILE* p) const noexcept { if (p) std::fclose(p); } };
+    std::unique_ptr<FILE, FileCloser> f_owner(f);
     Cur c{f};
     char magic[4];
     if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "GGUF", 4) != 0) {
-        std::fclose(f);
         err = path + " is not a GGUF file";
         return false;
     }
-    (void) c.rd<uint32_t>();
+    const uint32_t ver = c.rd<uint32_t>();
+    if (c.bad || ver != 3u) {
+        err = path + " unsupported GGUF version " + std::to_string(ver) + " (expected 3)";
+        return false;
+    }
     (void) c.rd<uint64_t>();
     const uint64_t nkv = c.rd<uint64_t>();
     auto value_size = [](uint32_t ty) -> uint64_t {
@@ -244,17 +270,38 @@ bool read_tokenizer_meta(const std::string& path, TokMeta& t, std::string& err) 
             const bool want_mrg = k == "tokenizer.ggml.merges";
             const bool want_ty  = k == "tokenizer.ggml.token_type";
             if (want_tok || want_mrg) {
+                if (et != 8) {
+                    err = "metadata array '" + k + "' must have STRING elements";
+                    return false;
+                }
                 for (uint64_t j = 0; j < n && !c.bad; ++j) {
                     std::string s = c.str();
                     if (want_tok) t.tokens.push_back(std::move(s));
                     else t.merges.push_back(std::move(s));
                 }
             } else if (want_ty) {
-                for (uint64_t j = 0; j < n && !c.bad; ++j) t.types.push_back(static_cast<int64_t>(c.rd<uint32_t>()));
+                if (et != 4 && et != 5) {
+                    err = "metadata array '" + k + "' must have U32/I32 elements";
+                    return false;
+                }
+                for (uint64_t j = 0; j < n && !c.bad; ++j) {
+                    const int64_t v = (et == 4) ? static_cast<int64_t>(c.rd<uint32_t>())
+                                                : static_cast<int64_t>(c.rd<int32_t>());
+                    t.types.push_back(v);
+                }
             } else if (et == 8) {
                 for (uint64_t j = 0; j < n && !c.bad; ++j) (void) c.str();
             } else {
-                c.skip(n * value_size(et));
+                const uint64_t elem_sz = value_size(et);
+                if (elem_sz == 0) {
+                    err = "unsupported metadata array element type for " + k;
+                    return false;
+                }
+                if (n > std::numeric_limits<uint64_t>::max() / elem_sz) {
+                    err = "metadata array byte size overflow for " + k;
+                    return false;
+                }
+                c.skip(n * elem_sz);
             }
         } else if (ty == 8) {
             std::string s = c.str();
@@ -271,11 +318,9 @@ bool read_tokenizer_meta(const std::string& path, TokMeta& t, std::string& err) 
             c.skip(value_size(ty));
         } else {
             err = "unsupported metadata value type for " + k;
-            std::fclose(f);
             return false;
         }
     }
-    std::fclose(f);
     if (c.bad) { err = "truncated metadata in " + path; return false; }
     return true;
 }
@@ -1587,6 +1632,8 @@ int run_cli(int argc, char** argv) {
             else if (a == "--model" || a == "--native") {
                 if (!require_arg(i, a, model_path)) return 2;
             }
+            else if (a.rfind("--model=", 0) == 0) model_path = a.substr(8);
+            else if (a.rfind("--native=", 0) == 0) model_path = a.substr(9);
             else if (a == "--draft") {
                 if (!require_arg(i, a, draft_path)) return 2;
             }
@@ -1715,14 +1762,28 @@ int run_cli(int argc, char** argv) {
             std::cerr << "Unknown --kv value: " << kv_arg << " (expected fp16, f16, q8_0, q8, q5_0, q5, q4_0, or q4)\n";
             return 2;
         }
-        const PlanCheck batch_chk = validate_batch_policy(max_batch, static_cast<int>(kv_mode), elastic);
-        if (!batch_chk) {
-            std::cerr << batch_chk.reason << " (got --batch " << max_batch
+        GlimmerLaunchConfig launch_cfg;
+        launch_cfg.target_gguf = model_path;
+        launch_cfg.draft_gguf = draft_path;
+        launch_cfg.gpus = gpus;
+        launch_cfg.max_context = capacity;
+        launch_cfg.kv_mode = kv_mode;
+        launch_cfg.elastic = elastic;
+        launch_cfg.kv_init_tokens = kv_init_tokens;
+        launch_cfg.mmproj_path = mmproj_path;
+        launch_cfg.mmproj_keep_ram = mmproj_keep_ram;
+        launch_cfg.image_cache_mib = image_cache_mib;
+        launch_cfg.image_cache_dir = image_cache_dir;
+        launch_cfg.image_cache_disk_mib = image_cache_disk_mib;
+        launch_cfg.image_cache_disk_days = image_cache_disk_days;
+        launch_cfg.split_layer = split_layer;
+        launch_cfg.max_batch = max_batch;
+        launch_cfg.hip = hip;
+
+        const PlanCheck launch_chk = validate_launch_config(launch_cfg);
+        if (!launch_chk) {
+            std::cerr << launch_chk.reason << " (got --batch " << max_batch
                       << ", --kv " << kv_arg << ", --elastic " << (elastic ? 1 : 0) << ")\n";
-            return 2;
-        }
-        if (max_batch > 64) {
-            std::cerr << "Invalid --batch value: " << max_batch << " (must be 1..64)\n";
             return 2;
         }
 
@@ -1746,12 +1807,7 @@ int run_cli(int argc, char** argv) {
 #endif
         }
 
-        GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
-                             mmproj_path, mmproj_keep_ram,
-                             image_cache_mib, image_cache_dir, image_cache_disk_mib, image_cache_disk_days,
-                             split_layer,
-                             max_batch,
-                             hip);
+        GlimmerEngine engine(launch_cfg);
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));

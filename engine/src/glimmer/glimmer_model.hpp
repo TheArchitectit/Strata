@@ -457,8 +457,21 @@ public:
         };
         auto get_num = [&](const std::string& key, double def) -> double {
             if (const auto* v = meta.get(key)) {
-                if (v->type == strata::MetaType::ARRAY && !v->items.empty()) return v->items[0].num();
-                if (v->is_num()) return v->num();
+                const strata::MetaValue* scalar = v;
+                if (v->type == strata::MetaType::ARRAY) {
+                    if (v->items.empty()) {
+                        throw std::runtime_error("GGUF metadata array key '" + key + "' is empty");
+                    }
+                    scalar = &v->items[0];
+                }
+                if (!scalar->is_num() || scalar->type == strata::MetaType::BOOL) {
+                    throw std::runtime_error("GGUF metadata key '" + key + "' must be numeric (not BOOL)");
+                }
+                const double dv = scalar->num();
+                if (!std::isfinite(dv) || !std::isfinite(static_cast<float>(dv))) {
+                    throw std::runtime_error("GGUF metadata key '" + key + "' must be finite float32");
+                }
+                return dv;
             }
             return def;
         };
@@ -469,15 +482,29 @@ public:
         cfg.n_head         = get_int(key_prefix + "attention.head_count", 32, 1, 1024);
         cfg.n_kv           = get_int(key_prefix + "attention.head_count_kv", 2, 1, 1024);
         cfg.head_dim       = get_int(key_prefix + "attention.key_length", 128, 1, 1024);
+        if (meta.get(key_prefix + "attention.value_length")) {
+            const int vlen = get_int(key_prefix + "attention.value_length", cfg.head_dim, 1, 1024);
+            if (vlen != cfg.head_dim) {
+                throw std::runtime_error("GGUF " + key_prefix + "attention.value_length (" +
+                                         std::to_string(vlen) + ") must equal key_length (" +
+                                         std::to_string(cfg.head_dim) + ")");
+            }
+        }
         cfg.sliding_window = get_int(key_prefix + "attention.sliding_window", 2048, INT32_MIN, INT32_MAX);
         if (cfg.sliding_window < 0) {
             throw std::runtime_error("strata-glimmer requires non-negative target sliding_window (got " +
                                      std::to_string(cfg.sliding_window) + ")");
         }
         cfg.rms_eps        = static_cast<float>(get_num(key_prefix + "attention.layer_norm_rms_epsilon", 1e-5));
+        if (!std::isfinite(cfg.rms_eps) || cfg.rms_eps <= 0.0f) {
+            throw std::runtime_error("GGUF " + key_prefix + "attention.layer_norm_rms_epsilon must be finite and > 0");
+        }
         cfg.rope_base      = static_cast<float>(get_num(key_prefix + "rope.freq_base", 500000.0));
         cfg.logit_softcap  = static_cast<float>(get_num(key_prefix + "final_logit_softcapping", 20.0));
         cfg.logit_scale    = static_cast<float>(get_num(key_prefix + "logit_scale", 1.0));
+        if (!std::isfinite(cfg.rope_base) || !std::isfinite(cfg.logit_softcap) || !std::isfinite(cfg.logit_scale)) {
+            throw std::runtime_error("GGUF rope_base, logit_softcap, and logit_scale must be finite");
+        }
         cfg.bos_id         = get_int("tokenizer.ggml.bos_token_id", 200000, 0, INT32_MAX);
         cfg.eos_id         = get_int("tokenizer.ggml.eos_token_id", 200001, 0, INT32_MAX);
         cfg.eot_id         = get_int("tokenizer.ggml.eot_token_id", 200008, 0, INT32_MAX);

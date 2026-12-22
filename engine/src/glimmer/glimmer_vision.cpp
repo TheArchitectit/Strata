@@ -220,6 +220,15 @@ struct LayerWeights {
     RawTensor ffn_up_w, ffn_up_b, ffn_down_w, ffn_down_b;
 };
 
+struct ThreadGuard {
+    std::vector<std::thread>& threads;
+    ~ThreadGuard() {
+        for (auto& th : threads) {
+            if (th.joinable()) th.join();
+        }
+    }
+};
+
 void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads) {
     const int N = w.n_out;
     const int K = w.n_in;
@@ -239,14 +248,7 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
         return;
     }
     std::vector<std::thread> pool;
-    struct ThreadGuard {
-        std::vector<std::thread>& threads;
-        ~ThreadGuard() {
-            for (auto& th : threads) {
-                if (th.joinable()) th.join();
-            }
-        }
-    } guard{pool};
+    ThreadGuard guard{pool};
     pool.reserve(workers);
     const int per = (N + workers - 1) / workers;
     for (int i = 0; i < workers; ++i) {
@@ -510,7 +512,7 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
         }
         const int merged_dim = mm * cur->n_embd;
 
-        auto elem_count = [&](const std::string& name, const RawTensor& t) -> size_t {
+        auto elem_count = [&](const std::string& name) -> size_t {
             const strata::TensorInfo* ti = cur->gguf->find(name);
             if (!ti) {
                 throw std::runtime_error("mmproj missing tensor: " + name);
@@ -523,11 +525,10 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
                 }
                 total *= static_cast<size_t>(d);
             }
-            (void)t;
             return total;
         };
         auto check_vec = [&](const RawTensor& t, const std::string& name, int expected_len) {
-            if (t.type != 0 || elem_count(name, t) != static_cast<size_t>(expected_len) ||
+            if (t.type != 0 || elem_count(name) != static_cast<size_t>(expected_len) ||
                 t.n_in != expected_len || t.n_out != 1) {
                 throw std::runtime_error("mmproj vector shape/type mismatch for " + name +
                                          " (expected F32[" + std::to_string(expected_len) + "])");
@@ -839,46 +840,48 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         apply_rope_2d(k.data());
 
         // Multi-head bidirectional self-attention
-        std::vector<std::thread> pool;
-        const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
-        for (int th = 0; th < n_threads; ++th) {
-            const int h0 = th * heads_per;
-            const int h1 = std::min(n_head, h0 + heads_per);
-            if (h0 >= h1) break;
-            pool.emplace_back([&, h0, h1]() {
-                std::vector<float> scores(static_cast<size_t>(n_patches));
-                for (int hd = h0; hd < h1; ++hd) {
-                    const int d0 = hd * head_dim;
-                    for (int t = 0; t < n_patches; ++t) {
-                        const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
-                        float mx = -1e30f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
-                            float dot = 0.0f;
-                            for (int d = 0; d < head_dim; ++d) dot += qt[d] * ks[d];
-                            dot *= attn_scale;
-                            scores[s] = dot;
-                            if (dot > mx) mx = dot;
-                        }
-                        float sum = 0.0f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            scores[s] = std::exp(scores[s] - mx);
-                            sum += scores[s];
-                        }
-                        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                        float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
-                        for (int d = 0; d < head_dim; ++d) ot[d] = 0.0f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            const float w = scores[s] * inv;
-                            const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
-                            for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
+        {
+            std::vector<std::thread> pool;
+            ThreadGuard guard{pool};
+            pool.reserve(static_cast<size_t>(n_threads));
+            const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
+            for (int th = 0; th < n_threads; ++th) {
+                const int h0 = th * heads_per;
+                const int h1 = std::min(n_head, h0 + heads_per);
+                if (h0 >= h1) break;
+                pool.emplace_back([&, h0, h1]() {
+                    std::vector<float> scores(static_cast<size_t>(n_patches));
+                    for (int hd = h0; hd < h1; ++hd) {
+                        const int d0 = hd * head_dim;
+                        for (int t = 0; t < n_patches; ++t) {
+                            const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
+                            float mx = -1e30f;
+                            for (int s = 0; s < n_patches; ++s) {
+                                const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
+                                float dot = 0.0f;
+                                for (int d = 0; d < head_dim; ++d) dot += qt[d] * ks[d];
+                                dot *= attn_scale;
+                                scores[s] = dot;
+                                if (dot > mx) mx = dot;
+                            }
+                            float sum = 0.0f;
+                            for (int s = 0; s < n_patches; ++s) {
+                                scores[s] = std::exp(scores[s] - mx);
+                                sum += scores[s];
+                            }
+                            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                            float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
+                            for (int d = 0; d < head_dim; ++d) ot[d] = 0.0f;
+                            for (int s = 0; s < n_patches; ++s) {
+                                const float w = scores[s] * inv;
+                                const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
+                                for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
         }
-        for (auto& th : pool) th.join();
-
         linear_batch(lw.out_w, Impl::as_f32(lw.out_b, "out_b"), attn_out.data(), branch.data(), n_patches, n_threads);
         for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
 
