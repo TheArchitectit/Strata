@@ -1,7 +1,10 @@
 #undef NDEBUG
 // From the repository root:
-// c++ -std=c++17 -O2 -Iengine/include engine/tests/muse_sampling.cpp -o /tmp/muse_sampling && /tmp/muse_sampling
+// c++ -std=c++17 -O2 engine/tests/muse_sampling.cpp -o /tmp/muse_sampling && /tmp/muse_sampling
 #include "../src/glimmer/hip/muse_sampling.hpp"
+#ifdef STRATA_QWEN35_SAMPLING_H
+#error "muse_sampling.hpp must not include strata/qwen35/sampling.hpp"
+#endif
 
 #include <cassert>
 #include <cstdio>
@@ -174,6 +177,17 @@ static void golden_vectors() {
     const auto v2 = verify_prefix({2, 1, 2, 3}, rows, 4, greedy, base_hist, rng, -1);
     assert(v2.keep == 2 && v2.pending == 1);
     assert(rng == std::mt19937_64(2026ULL));
+
+    // Empty logits guard returns -1 for both greedy and sampled modes.
+    {
+        std::vector<float> empty;
+        std::mt19937_64 r(99ULL);
+        Sampling gs;
+        gs.temperature = 0.0f;
+        assert(sample(empty, gs, {}, r) == -1);
+        gs.temperature = 1.0f;
+        assert(sample(empty, gs, {}, r) == -1);
+    }
 
     // Deterministic top_k=1 verify_prefix golden case (independent of uniform_real_distribution).
     Sampling top1;

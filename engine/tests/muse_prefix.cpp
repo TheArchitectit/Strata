@@ -200,6 +200,17 @@ static void golden_prefix_vectors() {
     assert(common(trail, trail_long, emb, emb_long, 2) == 2);
     assert(common(img, lit, emb, emb, 2) == 2);
     assert(skipped(img, 99, 2) == 4);
+
+    // width == 0 must reject -1 embedding markers and non-empty embedding vectors.
+    assert(common(img, img, {}, {}, 0) == 2);
+    assert(common(img, img, emb, emb, 0) == 0);
+    assert(common({1, 2}, {1, 2}, emb, {}, 0) == 0);
+    assert(common({1, 2}, {1, 2}, {}, emb, 0) == 0);
+
+    // available() must reject negative oldest or negative window.
+    assert(!available(10, -1, 2048));
+    assert(!available(10, 0, -1));
+    assert(!available(10, -1, -1));
 }
 
 int main() {
