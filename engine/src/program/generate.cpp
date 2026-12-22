@@ -4503,7 +4503,7 @@ int main(int argc, char** argv) {
     // Dispatch explicit --glimmer and dedicated model families AFTER HIP DLL/NUMA/kpack and --gpu setup.
     {
         bool explicit_glimmer = false;
-        const char* first_model_path = nullptr;
+        const char* model_path = nullptr;
         const char* export_tok_model = nullptr;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--") == 0) break;
@@ -4511,10 +4511,18 @@ int main(int argc, char** argv) {
                 explicit_glimmer = true;
                 continue;
             }
+            if (std::strncmp(argv[i], "--model=", 8) == 0 && argv[i][8] != '\0') {
+                model_path = argv[i] + 8;
+                continue;
+            }
+            if (std::strncmp(argv[i], "--native=", 9) == 0 && argv[i][9] != '\0') {
+                model_path = argv[i] + 9;
+                continue;
+            }
             const int arity = strata_cli_value_arity(argv[i]);
-            if (!first_model_path && i + 1 < argc &&
+            if (i + 1 < argc &&
                 (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0)) {
-                first_model_path = argv[i + 1];
+                model_path = argv[i + 1];
             } else if (!export_tok_model && i + 2 < argc &&
                        std::strcmp(argv[i], "--export-tokenizer") == 0) {
                 export_tok_model = argv[i + 1];
@@ -4538,7 +4546,7 @@ int main(int argc, char** argv) {
             filtered.push_back(nullptr);
             return strata_dispatch_glimmer((int) filtered.size() - 1, filtered.data());
         }
-        if (!first_model_path && export_tok_model) {
+        if (!model_path && export_tok_model) {
             strata::ModelFamily family = strata::ModelFamily::Unknown;
             try {
                 const strata::GgufFile meta(strata::gguf_split_paths(export_tok_model).front());
@@ -4548,12 +4556,12 @@ int main(int argc, char** argv) {
             }
             if (family == strata::ModelFamily::MuseGlimmer) return strata_dispatch_glimmer(argc, argv);
         }
-        if (first_model_path) {
+        if (model_path) {
             strata::ModelFamily family = strata::ModelFamily::Unknown;
             try {
                 // A split model carries general.architecture in its first shard only, and the flag may name any
                 // shard, so resolve the set before reading the header.
-                const strata::GgufFile meta(strata::gguf_split_paths(first_model_path).front());
+                const strata::GgufFile meta(strata::gguf_split_paths(model_path).front());
                 family = strata::model_family(meta);
             } catch (const std::exception&) {
                 // not readable here: the normal path below reports it
