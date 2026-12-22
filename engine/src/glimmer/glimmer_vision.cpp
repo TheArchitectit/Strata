@@ -13,11 +13,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <thread>
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #include <immintrin.h>
 #endif
 
@@ -73,7 +74,7 @@ inline size_t ggml_row_bytes(int type, int n_in) {
     }
 }
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 inline float hsum256(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -88,7 +89,7 @@ inline float hsum256(__m256 v) {
 
 float dot_row(int type, const uint8_t* wrow, const float* x, int n_in) {
     float acc = 0.0f;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     if (type == 0) {
         __m256 vsum = _mm256_setzero_ps();
         const float* wf = reinterpret_cast<const float*>(wrow);
@@ -238,6 +239,14 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
         return;
     }
     std::vector<std::thread> pool;
+    struct ThreadGuard {
+        std::vector<std::thread>& threads;
+        ~ThreadGuard() {
+            for (auto& th : threads) {
+                if (th.joinable()) th.join();
+            }
+        }
+    } guard{pool};
     pool.reserve(workers);
     const int per = (N + workers - 1) / workers;
     for (int i = 0; i < workers; ++i) {
@@ -245,7 +254,6 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
         const int r1 = std::min(N, r0 + per);
         if (r0 < r1) pool.emplace_back(run_range, r0, r1);
     }
-    for (auto& th : pool) th.join();
 }
 
 void layer_norm_batch(const float* x, const float* w, const float* b, float* y, int T, int H, float eps) {
@@ -271,6 +279,7 @@ void layer_norm_batch(const float* x, const float* w, const float* b, float* y, 
 
 struct GlimmerVision::Impl {
     std::unique_ptr<strata::GgufFile> gguf;
+    mutable std::deque<std::vector<float>> aligned_storage;
 
     int image_size = 896;
     int patch_size = 14;
@@ -327,16 +336,17 @@ struct GlimmerVision::Impl {
         if (r.n_in <= 0 || r.n_out <= 0) {
             throw std::runtime_error("mmproj tensor has invalid shape: " + name);
         }
+        size_t n_rows = 1;
         if (ti->shape.size() <= 2) {
             if (r.row_bytes == 0 || static_cast<size_t>(r.n_out) > avail / r.row_bytes) {
                 throw std::runtime_error("mmproj tensor exceeds file bounds: " + name);
             }
+            n_rows = static_cast<size_t>(r.n_out);
         } else {
             if (r.row_bytes == 0) {
                 throw std::runtime_error("mmproj tensor has unsupported type: " + name);
             }
             const size_t max_rows = avail / r.row_bytes;
-            size_t n_rows = 1;
             for (size_t d = 1; d < ti->shape.size(); ++d) {
                 if (ti->shape[d] == 0) {
                     throw std::runtime_error("mmproj tensor has invalid shape: " + name);
@@ -348,6 +358,17 @@ struct GlimmerVision::Impl {
                 n_rows *= static_cast<size_t>(dim64);
             }
         }
+        const size_t req_align = (r.type == 0)
+            ? alignof(float)
+            : ((r.type == 1 || r.type == 30) ? alignof(uint16_t) : 1u);
+        if (req_align > 1u && (reinterpret_cast<uintptr_t>(r.data) % req_align) != 0) {
+            const size_t total_bytes = n_rows * r.row_bytes;
+            const size_t n_floats = (total_bytes + sizeof(float) - 1u) / sizeof(float);
+            aligned_storage.emplace_back(n_floats);
+            auto& buf = aligned_storage.back();
+            std::memcpy(buf.data(), r.data, total_bytes);
+            r.data = reinterpret_cast<const uint8_t*>(buf.data());
+        }
         return r;
     }
 
@@ -355,6 +376,9 @@ struct GlimmerVision::Impl {
         if (!t.data || t.type != 0) {
             throw std::runtime_error("mmproj expected F32 tensor for " + label +
                                      " (got type " + std::to_string(t.type) + ")");
+        }
+        if ((reinterpret_cast<uintptr_t>(t.data) % alignof(float)) != 0) {
+            throw std::runtime_error("mmproj misaligned F32 tensor for " + label);
         }
         return reinterpret_cast<const float*>(t.data);
     }
@@ -403,10 +427,11 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
             throw std::runtime_error(std::string("mmproj metadata key must be floating-point: ") + key);
         }
         const double dv = mv->num();
-        if (!std::isfinite(dv)) {
-            throw std::runtime_error(std::string("mmproj metadata key must be finite: ") + key);
+        const float fv = static_cast<float>(dv);
+        if (!std::isfinite(fv)) {
+            throw std::runtime_error(std::string("mmproj metadata key must be finite float32: ") + key);
         }
-        dst = static_cast<float>(dv);
+        dst = fv;
     };
     auto read_meta_f32_3 = [&](const char* key, float dst[3]) {
         const auto* mv = next->gguf->get(key);
@@ -417,10 +442,11 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
         }
         for (int i = 0; i < 3; ++i) {
             const double dv = mv->items[i].num();
-            if (!std::isfinite(dv)) {
-                throw std::runtime_error(std::string("mmproj metadata array entry must be finite: ") + key);
+            const float fv = static_cast<float>(dv);
+            if (!std::isfinite(fv)) {
+                throw std::runtime_error(std::string("mmproj metadata array entry must be finite float32: ") + key);
             }
-            dst[i] = static_cast<float>(dv);
+            dst[i] = fv;
         }
     };
 
@@ -437,6 +463,15 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
         read_meta_f32("clip.vision.attention.layer_norm_epsilon", cur->eps);
         read_meta_f32_3("clip.vision.image_mean", cur->mean);
         read_meta_f32_3("clip.vision.image_std", cur->std_v);
+
+        if (!std::isfinite(cur->eps) || cur->eps <= 0.0f) {
+            throw std::runtime_error("mmproj layer_norm_epsilon must be finite and > 0");
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(cur->mean[c]) || !std::isfinite(cur->std_v[c]) || cur->std_v[c] <= 0.0f) {
+                throw std::runtime_error("mmproj image_mean must be finite and image_std must be finite and > 0");
+            }
+        }
 
         constexpr int64_t kMaxDim = 65536;
         if (cur->image_size <= 0 || cur->image_size > kMaxDim ||
@@ -513,13 +548,27 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
         if (static_cast<size_t>(cur->n_embd) > std::numeric_limits<size_t>::max() / patch_k) {
             throw std::runtime_error("mmproj patch weight size overflow");
         }
-        const size_t want_patch_elems = static_cast<size_t>(cur->n_embd) * patch_k;
-        if (cur->patch_w0.type != 0 || elem_count("v.patch_embd.weight", cur->patch_w0) != want_patch_elems) {
-            throw std::runtime_error("mmproj v.patch_embd.weight shape/type mismatch");
-        }
-        if (cur->patch_w1.data &&
-            (cur->patch_w1.type != 0 || elem_count("v.patch_embd.weight.1", cur->patch_w1) != want_patch_elems)) {
-            throw std::runtime_error("mmproj v.patch_embd.weight.1 shape/type mismatch");
+        auto check_patch_layout = [&](const char* name, const RawTensor& t) {
+            const strata::TensorInfo* ti = cur->gguf->find(name);
+            if (!ti || t.type != 0) {
+                throw std::runtime_error(std::string("mmproj ") + name + " shape/type mismatch");
+            }
+            const bool ok_4d = (ti->shape.size() == 4 &&
+                                ti->shape[0] == static_cast<uint64_t>(cur->patch_size) &&
+                                ti->shape[1] == static_cast<uint64_t>(cur->patch_size) &&
+                                ti->shape[2] == 3u &&
+                                ti->shape[3] == static_cast<uint64_t>(cur->n_embd));
+            const bool ok_2d = (ti->shape.size() == 2 &&
+                                ti->shape[0] == static_cast<uint64_t>(patch_k) &&
+                                ti->shape[1] == static_cast<uint64_t>(cur->n_embd));
+            if (!ok_4d && !ok_2d) {
+                throw std::runtime_error(std::string("mmproj ") + name +
+                                         " layout mismatch (expected [P,P,3,n_embd] or [3*P*P,n_embd])");
+            }
+        };
+        check_patch_layout("v.patch_embd.weight", cur->patch_w0);
+        if (cur->patch_w1.data) {
+            check_patch_layout("v.patch_embd.weight.1", cur->patch_w1);
         }
         if (cur->image_size < align * 8) {
             throw std::runtime_error("mmproj image_size too small for patch*merge*8");

@@ -420,43 +420,76 @@ bool parse_strict_csv_ids(const std::string& csv, std::vector<int32_t>& out, std
 }
 
 std::string decode_wire_path(const std::string& raw) {
-    // Match hy4_kind.encode_path conventions: single-pass decode of %25 -> '%' and %20 -> ' '.
+    // Single-pass decode matching muse_kind/hy4_kind encode_path: %25, %20, %0A, %0D, %09.
     std::string out;
     out.reserve(raw.size());
     for (std::size_t i = 0; i < raw.size(); ++i) {
         if (raw[i] == '%' && i + 2 < raw.size()) {
-            if (raw[i + 1] == '2' && raw[i + 2] == '5') {
-                out.push_back('%');
-                i += 2;
-                continue;
-            }
-            if (raw[i + 1] == '2' && raw[i + 2] == '0') {
-                out.push_back(' ');
-                i += 2;
-                continue;
-            }
+            const char h1 = raw[i + 1];
+            const char h2 = raw[i + 2];
+            if (h1 == '2' && h2 == '5') { out.push_back('%'); i += 2; continue; }
+            if (h1 == '2' && h2 == '0') { out.push_back(' '); i += 2; continue; }
+            if (h1 == '0' && (h2 == 'A' || h2 == 'a')) { out.push_back('\n'); i += 2; continue; }
+            if (h1 == '0' && (h2 == 'D' || h2 == 'd')) { out.push_back('\r'); i += 2; continue; }
+            if (h1 == '0' && h2 == '9') { out.push_back('\t'); i += 2; continue; }
         }
         out.push_back(raw[i]);
     }
     return out;
 }
 
-bool parse_gpu_list(const std::string& list, int& out_count) {
+bool parse_strict_bool(const std::string& s, bool& out) {
+    if (s == "1" || s == "on" || s == "true") { out = true; return true; }
+    if (s == "0" || s == "off" || s == "false") { out = false; return true; }
+    return false;
+}
+
+bool parse_gpu_list(const std::string& list, int& out_count, std::string& out_normalized) {
     if (list.empty()) return false;
-    int count = 0;
+    std::vector<int> seen;
+    std::string norm;
     std::size_t i = 0;
     for (;;) {
         const std::size_t comma = list.find(',', i);
         const std::string part = list.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
         int dev = -1;
         if (part.empty() || !parse_strict_int(part, dev) || dev < 0) return false;
-        ++count;
+        if (std::find(seen.begin(), seen.end(), dev) != seen.end()) return false;
+        seen.push_back(dev);
+        if (!norm.empty()) norm.push_back(',');
+        norm += std::to_string(dev);
         if (comma == std::string::npos) break;
         i = comma + 1;
     }
-    if (count < 1) return false;
-    out_count = count;
+    if (seen.empty()) return false;
+    out_count = static_cast<int>(seen.size());
+    out_normalized = std::move(norm);
     return true;
+}
+
+int cli_option_arity(const std::string& a) {
+    if (a == "--export-tokenizer") return 2;
+    if (a == "--model" || a == "--native" || a == "--draft" ||
+        a == "--tier-hot" || a == "--tier-slots" || a == "--chunk" || a == "--draft-tokens" ||
+        a == "--gpus" || a == "--gpu" || a == "--capacity" || a == "--max-context" ||
+        a == "--max-tokens" || a == "--kv" || a == "--elastic" || a == "--kv-init" ||
+        a == "--mmproj" || a == "--mmproj-ram" || a == "--image-cache-mib" ||
+        a == "--image-cache-dir" || a == "--image-cache-disk-mib" ||
+        a == "--image-cache-disk-days" || a == "--split-layer" || a == "--batch" ||
+        a == "--temp" || a == "--ids") {
+        return 1;
+    }
+    return 0;
+}
+
+bool prescan_serve_flag(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--") break;
+        if (a == "--serve") return true;
+        i += cli_option_arity(a);
+    }
+    return false;
 }
 
 bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
@@ -526,7 +559,13 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
                 err = "invalid pos0";
                 return false;
             }
-        } else if (k == "image" && !v.empty()) r.images.push_back(decode_wire_path(v));
+        } else if (k == "image" && !v.empty()) {
+            if (v.find('\r') != std::string::npos || v.find('\n') != std::string::npos) {
+                err = "image path must not contain raw CR/LF";
+                return false;
+            }
+            r.images.push_back(decode_wire_path(v));
+        }
         else if (k == "seed") {
             if (!parse_strict_u64(v, r.smp.seed)) { err = "invalid seed"; return false; }
         }
@@ -1482,14 +1521,12 @@ int run_cli(int argc, char** argv) {
     try {
         std::string model_path;
         std::string draft_path;
+        std::string gpu_list_arg;
         int gpus = 1;
         int capacity = 4096;
         int max_tokens = 128;
-        bool serve_line_proto = false;
+        bool serve_line_proto = prescan_serve_flag(argc, argv);
         bool serve_stdio = false;
-        for (int i = 1; i < argc; ++i) {
-            if (std::string(argv[i]) == "--serve") serve_line_proto = true;
-        }
         std::vector<std::string> unknown_args;
         std::string kv_arg = "fp16";
         bool elastic = false;
@@ -1506,57 +1543,147 @@ int run_cli(int argc, char** argv) {
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
 
+        auto require_arg = [&](int& idx, const std::string& flag, std::string& out) -> bool {
+            if (idx + 1 >= argc) {
+                std::cerr << "Missing value for " << flag << "\n";
+                return false;
+            }
+            out = argv[++idx];
+            return true;
+        };
+        auto require_int = [&](int& idx, const std::string& flag, int min_val, int& dst) -> bool {
+            std::string val;
+            if (!require_arg(idx, flag, val)) return false;
+            int iv = 0;
+            if (!parse_strict_int(val, iv) || iv < min_val) {
+                std::cerr << "Invalid " << flag << " value: " << val << "\n";
+                return false;
+            }
+            dst = iv;
+            return true;
+        };
+        auto require_bool = [&](int& idx, const std::string& flag, bool& dst) -> bool {
+            std::string val;
+            if (!require_arg(idx, flag, val)) return false;
+            if (!parse_strict_bool(val, dst)) {
+                std::cerr << "Invalid " << flag << " value: " << val << " (expected 1|on|true or 0|off|false)\n";
+                return false;
+            }
+            return true;
+        };
+
         for (int i = 1; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "--export-tokenizer" && i + 2 < argc) return export_tokenizer(argv[i + 1], argv[i + 2]);
+            const std::string a = argv[i];
+            if (a == "--") {
+                break;
+            } else if (a == "--export-tokenizer") {
+                if (i + 2 >= argc) {
+                    std::cerr << "Missing arguments for --export-tokenizer MODEL.gguf DIR\n";
+                    return 2;
+                }
+                return export_tokenizer(argv[i + 1], argv[i + 2]);
+            }
             else if (a == "--glimmer") {}
-            else if ((a == "--model" || a == "--native") && i + 1 < argc) model_path = argv[++i];
-            else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
+            else if (a == "--model" || a == "--native") {
+                if (!require_arg(i, a, model_path)) return 2;
+            }
+            else if (a == "--draft") {
+                if (!require_arg(i, a, draft_path)) return 2;
+            }
 #ifdef STRATA_USE_HIP
-            else if (a == "--tier-hot" && i + 1 < argc) hip.hot_layers = std::stoi(argv[++i]);
-            else if (a == "--tier-slots" && i + 1 < argc) hip.slots = std::stoi(argv[++i]);
-            else if (a == "--chunk" && i + 1 < argc) hip.chunk = std::stoi(argv[++i]);
-            else if (a == "--draft-tokens" && i + 1 < argc) hip.draft_tokens = std::stoi(argv[++i]);
+            else if (a == "--tier-hot") {
+                if (!require_int(i, a, -1, hip.hot_layers)) return 2;
+            }
+            else if (a == "--tier-slots") {
+                if (!require_int(i, a, 1, hip.slots)) return 2;
+            }
+            else if (a == "--chunk") {
+                if (!require_int(i, a, 1, hip.chunk)) return 2;
+            }
+            else if (a == "--draft-tokens") {
+                if (!require_int(i, a, 1, hip.draft_tokens)) return 2;
+            }
 #endif
-            else if (a == "--gpus" && i + 1 < argc) gpus = std::stoi(argv[++i]);
-            else if (a == "--gpu" && i + 1 < argc) {
-                if (!parse_gpu_list(argv[++i], gpus)) {
-                    std::cerr << "Invalid --gpu list: " << argv[i] << " (expected comma-separated device indices)\n";
+            else if (a == "--gpus") {
+                if (!require_int(i, a, 1, gpus)) return 2;
+            }
+            else if (a == "--gpu") {
+                std::string gl;
+                if (!require_arg(i, a, gl)) return 2;
+                if (!parse_gpu_list(gl, gpus, gpu_list_arg)) {
+                    std::cerr << "Invalid --gpu list: " << gl << " (expected unique comma-separated device indices)\n";
                     return 2;
                 }
             }
             else if (a.rfind("--gpu=", 0) == 0) {
                 const std::string gl = a.substr(6);
-                if (!parse_gpu_list(gl, gpus)) {
-                    std::cerr << "Invalid --gpu list: " << gl << " (expected comma-separated device indices)\n";
+                if (!parse_gpu_list(gl, gpus, gpu_list_arg)) {
+                    std::cerr << "Invalid --gpu list: " << gl << " (expected unique comma-separated device indices)\n";
                     return 2;
                 }
             }
-            else if ((a == "--capacity" || a == "--max-context") && i + 1 < argc) capacity = std::stoi(argv[++i]);
-            else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
-            else if (a == "--kv" && i + 1 < argc) kv_arg = argv[++i];
-            else if (a.rfind("--kv=", 0) == 0) kv_arg = a.substr(5);
-            else if (a == "--elastic" && i + 1 < argc) {
-                std::string v = argv[++i];
-                elastic = (v == "1" || v == "on" || v == "true");
+            else if (a == "--capacity" || a == "--max-context") {
+                if (!require_int(i, a, 1, capacity)) return 2;
             }
-            else if (a == "--kv-init" && i + 1 < argc) kv_init_tokens = std::max(256, std::stoi(argv[++i]));
-            else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
-            else if (a == "--mmproj-ram" && i + 1 < argc) mmproj_keep_ram = (std::stoi(argv[++i]) != 0);
-            else if (a == "--image-cache-mib" && i + 1 < argc) image_cache_mib = std::max(0, std::stoi(argv[++i]));
-            else if (a == "--image-cache-dir" && i + 1 < argc) image_cache_dir = argv[++i];
-            else if (a == "--image-cache-disk-mib" && i + 1 < argc) image_cache_disk_mib = std::max(0, std::stoi(argv[++i]));
-            else if (a == "--image-cache-disk-days" && i + 1 < argc) image_cache_disk_days = std::max(0, std::stoi(argv[++i]));
-            else if (a == "--split-layer" && i + 1 < argc) split_layer = std::max(0, std::stoi(argv[++i]));
-            else if (a == "--batch" && i + 1 < argc) max_batch = std::max(1, std::min(64, std::stoi(argv[++i])));
-            else if (a == "--temp" && i + 1 < argc) cli_opts.temperature = std::stof(argv[++i]);
+            else if (a == "--max-tokens") {
+                if (!require_int(i, a, 0, max_tokens)) return 2;
+            }
+            else if (a == "--kv") {
+                if (!require_arg(i, a, kv_arg)) return 2;
+            }
+            else if (a.rfind("--kv=", 0) == 0) kv_arg = a.substr(5);
+            else if (a == "--elastic") {
+                if (!require_bool(i, a, elastic)) return 2;
+            }
+            else if (a == "--kv-init") {
+                if (!require_int(i, a, 1, kv_init_tokens)) return 2;
+            }
+            else if (a == "--mmproj") {
+                if (!require_arg(i, a, mmproj_path)) return 2;
+            }
+            else if (a == "--mmproj-ram") {
+                if (!require_bool(i, a, mmproj_keep_ram)) return 2;
+            }
+            else if (a == "--image-cache-mib") {
+                if (!require_int(i, a, 0, image_cache_mib)) return 2;
+            }
+            else if (a == "--image-cache-dir") {
+                if (!require_arg(i, a, image_cache_dir)) return 2;
+            }
+            else if (a == "--image-cache-disk-mib") {
+                if (!require_int(i, a, 0, image_cache_disk_mib)) return 2;
+            }
+            else if (a == "--image-cache-disk-days") {
+                if (!require_int(i, a, 0, image_cache_disk_days)) return 2;
+            }
+            else if (a == "--split-layer") {
+                if (!require_int(i, a, 0, split_layer)) return 2;
+            }
+            else if (a == "--batch") {
+                std::string val;
+                if (!require_arg(i, a, val)) return 2;
+                if (!parse_strict_int(val, max_batch)) {
+                    std::cerr << "Invalid --batch value: " << val << "\n";
+                    return 2;
+                }
+            }
+            else if (a == "--temp") {
+                std::string val;
+                if (!require_arg(i, a, val)) return 2;
+                if (!parse_strict_float(val, cli_opts.temperature)) {
+                    std::cerr << "Invalid --temp value: " << val << "\n";
+                    return 2;
+                }
+            }
             else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
-            else if (a == "--ids" && i + 1 < argc) {
-                std::stringstream ss(argv[++i]);
-                std::string tok;
-                while (std::getline(ss, tok, ',')) {
-                    if (!tok.empty()) cli_ids.push_back(std::stoi(tok));
+            else if (a == "--ids") {
+                std::string csv;
+                if (!require_arg(i, a, csv)) return 2;
+                std::string csv_err;
+                if (!parse_strict_csv_ids(csv, cli_ids, csv_err)) {
+                    std::cerr << "Invalid --ids value: " << csv_err << "\n";
+                    return 2;
                 }
             } else if (a == "--help" || a == "-h") {
                 print_usage();
@@ -1593,6 +1720,30 @@ int run_cli(int argc, char** argv) {
             std::cerr << batch_chk.reason << " (got --batch " << max_batch
                       << ", --kv " << kv_arg << ", --elastic " << (elastic ? 1 : 0) << ")\n";
             return 2;
+        }
+        if (max_batch > 64) {
+            std::cerr << "Invalid --batch value: " << max_batch << " (must be 1..64)\n";
+            return 2;
+        }
+
+        if (!gpu_list_arg.empty()) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+            constexpr const char* kVisVar = "HIP_VISIBLE_DEVICES";
+#else
+            constexpr const char* kVisVar = "CUDA_VISIBLE_DEVICES";
+#endif
+            const char* prev = std::getenv(kVisVar);
+            if (prev && *prev && gpu_list_arg != prev) {
+                std::fprintf(stderr, "[glimmer] %s already set to '%s'; applying --gpu=%s\n",
+                             kVisVar, prev, gpu_list_arg.c_str());
+            }
+#ifdef _WIN32
+            _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+            _putenv_s(kVisVar, gpu_list_arg.c_str());
+#else
+            setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
+            setenv(kVisVar, gpu_list_arg.c_str(), 1);
+#endif
         }
 
         GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
